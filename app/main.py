@@ -463,7 +463,7 @@ def google_login(body: GoogleLoginRequest, response: Response):
         from google.oauth2 import id_token
         from google.auth.transport import requests as google_requests
     except ImportError as exc:
-        raise HTTPException(503, "Install google-auth in the backend environment") from exc
+        raise HTTPException(503, f"Google auth import failed: {type(exc).__name__}: {exc}") from exc
     try:
         claims = id_token.verify_oauth2_token(body.credential, google_requests.Request(), GOOGLE_CLIENT_ID)
     except Exception as exc:
