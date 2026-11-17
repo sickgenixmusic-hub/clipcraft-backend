@@ -24,7 +24,7 @@ import sys
 import uuid
 import time
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from urllib.parse import urlparse
@@ -457,6 +457,7 @@ def _plan_connection():
             updated_at TEXT NOT NULL
         )
     """)
+    db.execute("CREATE TABLE IF NOT EXISTS managed_identities (email TEXT PRIMARY KEY, user_id TEXT NOT NULL UNIQUE)")
     return db
 
 
@@ -486,13 +487,58 @@ class UserAccessChange(BaseModel):
 
 @app.get("/api/admin/users")
 def list_managed_users(_: dict = Depends(admin_user)):
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
     with _plan_connection() as db:
-        rows = db.execute("SELECT email, enabled, updated_at FROM managed_users ORDER BY email").fetchall()
+        rows = db.execute("""
+            SELECT m.email, m.enabled, m.updated_at, i.user_id,
+                   COALESCE(a.plan, 'free'), a.pro_until, COALESCE(u.used, 0)
+            FROM managed_users m
+            LEFT JOIN managed_identities i ON i.email = m.email
+            LEFT JOIN accounts a ON a.user_id = i.user_id
+            LEFT JOIN (
+                SELECT user_id, SUM(clips) AS used FROM clip_usage
+                WHERE month = ? AND state IN ('reserved', 'completed') GROUP BY user_id
+            ) u ON u.user_id = i.user_id ORDER BY m.email
+        """, (month,)).fetchall()
         jobs = dict(db.execute("SELECT state, COUNT(*) FROM clip_usage GROUP BY state").fetchall())
-    return {
-        "users": [{"email": email, "enabled": bool(enabled), "updated_at": updated_at} for email, enabled, updated_at in rows],
-        "jobs": jobs,
-    }
+    users = []
+    for email, enabled, updated_at, user_id, assigned_plan, expiry, used in rows:
+        active = _active_plan((assigned_plan, expiry))
+        limit = PLAN_LIMITS[active]
+        users.append({
+            "email": email, "enabled": bool(enabled), "updated_at": updated_at,
+            "linked": bool(user_id), "plan": active, "assigned_plan": assigned_plan,
+            "expires_at": expiry, "monthly_limit": limit if user_id else None,
+            "used": used if user_id else None,
+            "remaining": max(0, limit - used) if user_id else None,
+        })
+    return {"users": users, "jobs": jobs}
+
+
+class AdminPlanChange(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    plan: Literal["free", "pro", "scale"]
+    days: int = Field(default=30, ge=1, le=365)
+
+
+@app.post("/api/admin/users/plan")
+def change_managed_plan(change: AdminPlanChange, _: dict = Depends(admin_user)):
+    email = change.email.strip().lower()
+    expiry = None if change.plan == "free" else (
+        datetime.now(timezone.utc) + timedelta(days=change.days)
+    ).isoformat()
+    with _plan_connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        identity = db.execute(
+            "SELECT user_id FROM managed_identities WHERE email = ?", (email,)
+        ).fetchone()
+        if identity is None:
+            raise HTTPException(409, "The user must sign in with Google before assigning a plan")
+        db.execute("""
+            INSERT INTO accounts (user_id, plan, pro_until) VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan, pro_until=excluded.pro_until
+        """, (identity[0], change.plan, expiry))
+    return {"plan": change.plan, "expires_at": expiry}
 
 
 @app.post("/api/admin/users")
@@ -573,6 +619,11 @@ def google_login(body: GoogleLoginRequest, response: Response):
                 "INSERT OR IGNORE INTO managed_users (email, enabled, updated_at) VALUES (?, 1, ?)",
                 (email, datetime.now(timezone.utc).isoformat()),
             )
+            db.execute("DELETE FROM managed_identities WHERE user_id = ? AND email <> ?", (user["sub"], email))
+            db.execute("""
+                INSERT INTO managed_identities (email, user_id) VALUES (?, ?)
+                ON CONFLICT(email) DO UPDATE SET user_id=excluded.user_id
+            """, (email, user["sub"]))
     response.set_cookie(SESSION_COOKIE, _encode_session(user), max_age=24 * 3600,
                         httponly=True, secure=os.environ.get("CLIPCRAFT_COOKIE_SECURE", "0") == "1",
                         samesite="lax", path="/")
