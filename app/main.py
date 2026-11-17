@@ -425,6 +425,7 @@ def current_user(request: Request) -> dict:
         user = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
         if not isinstance(user, dict) or not user.get("sub") or int(user["exp"]) <= time.time():
             raise ValueError("Expired session")
+        _check_account_access(user)
         return user
     except (ValueError, KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
         raise HTTPException(401, "Sign in with Google to continue")
@@ -449,7 +450,64 @@ def _plan_connection():
     db.execute("PRAGMA busy_timeout=30000")
     db.execute("CREATE TABLE IF NOT EXISTS accounts (user_id TEXT PRIMARY KEY, plan TEXT NOT NULL DEFAULT 'free', pro_until TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS clip_usage (job_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, month TEXT NOT NULL, clips INTEGER NOT NULL, state TEXT NOT NULL)")
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS managed_users (
+            email TEXT PRIMARY KEY,
+            enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+            updated_at TEXT NOT NULL
+        )
+    """)
     return db
+
+
+def _owner_email() -> str:
+    return os.environ.get("ATRONIX_ADMIN_EMAIL", "").strip().lower()
+
+
+def _check_account_access(user: dict) -> None:
+    email = str(user.get("email", "")).strip().lower()
+    if email and email != _owner_email():
+        with _plan_connection() as db:
+            row = db.execute("SELECT enabled FROM managed_users WHERE email = ?", (email,)).fetchone()
+        if row is not None and not row[0]:
+            raise HTTPException(403, "This account's access is disabled")
+
+
+def admin_user(user: dict = Depends(current_user)) -> dict:
+    if not _owner_email() or str(user.get("email", "")).strip().lower() != _owner_email():
+        raise HTTPException(403, "Owner access is required")
+    return user
+
+
+class UserAccessChange(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    enabled: bool
+
+
+@app.get("/api/admin/users")
+def list_managed_users(_: dict = Depends(admin_user)):
+    with _plan_connection() as db:
+        rows = db.execute("SELECT email, enabled, updated_at FROM managed_users ORDER BY email").fetchall()
+        jobs = dict(db.execute("SELECT state, COUNT(*) FROM clip_usage GROUP BY state").fetchall())
+    return {
+        "users": [{"email": email, "enabled": bool(enabled), "updated_at": updated_at} for email, enabled, updated_at in rows],
+        "jobs": jobs,
+    }
+
+
+@app.post("/api/admin/users")
+def change_user_access(change: UserAccessChange, _: dict = Depends(admin_user)):
+    email = change.email.strip().lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise HTTPException(422, "Enter a valid Google account email")
+    if email == _owner_email():
+        raise HTTPException(400, "The owner account cannot be changed here")
+    with _plan_connection() as db:
+        db.execute("""
+            INSERT INTO managed_users (email, enabled, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(email) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at
+        """, (email, int(change.enabled), datetime.now(timezone.utc).isoformat()))
+    return {"email": email, "enabled": change.enabled}
 
 
 def _monthly_plan(user_id: str) -> dict:
@@ -507,6 +565,14 @@ def google_login(body: GoogleLoginRequest, response: Response):
     if claims.get("iss") not in ("accounts.google.com", "https://accounts.google.com") or not claims.get("email_verified") or not claims.get("sub"):
         raise HTTPException(401, "Google account is not verified")
     user = {k: claims.get(k, "") for k in ("sub", "email", "name", "picture")}
+    _check_account_access(user)
+    email = str(user["email"]).strip().lower()
+    if email and email != _owner_email():
+        with _plan_connection() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO managed_users (email, enabled, updated_at) VALUES (?, 1, ?)",
+                (email, datetime.now(timezone.utc).isoformat()),
+            )
     response.set_cookie(SESSION_COOKIE, _encode_session(user), max_age=24 * 3600,
                         httponly=True, secure=os.environ.get("CLIPCRAFT_COOKIE_SECURE", "0") == "1",
                         samesite="lax", path="/")
