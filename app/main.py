@@ -937,6 +937,20 @@ def process_video(request: VideoRequest, user: dict = Depends(current_user)):
     return _process_video(request, user)
 
 
+def _youtube_runtime():
+    configured = os.environ.get("ATRONIX_DENO_PATH", "").strip()
+    candidates = (
+        configured,
+        shutil.which("deno"),
+        str(Path.home() / ".deno" / "bin" / ("deno.exe" if os.name == "nt" else "deno")),
+        "/opt/render/.deno/bin/deno",
+    )
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return f"deno:{candidate}"
+    return "deno"
+
+
 def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | None = None):
     if uploaded_source is None and not valid_youtube_url(request.url):
         raise HTTPException(400, "Use a valid HTTPS YouTube URL")
@@ -976,7 +990,7 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
         else:
             command(
                 [sys.executable, "-m", "yt_dlp",
-                 "--js-runtimes", "deno",
+                 "--js-runtimes", _youtube_runtime(),
                  "--no-playlist", "--no-progress",
                  "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
                  "--merge-output-format", "mp4",
@@ -1182,6 +1196,12 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
             (job_dir / "error.txt").write_text(str(exc), encoding="utf-8")
         except OSError:
             log.exception("Could not write error report for job %s", job_id)
+        if uploaded_source is None and str(exc).startswith("YouTube download failed"):
+            raise HTTPException(502, detail={
+                "job_id": job_id,
+                "code": "youtube_download_failed",
+                "message": "YouTube download failed. Upload an MP4 to continue.",
+            }) from exc
         raise HTTPException(500, detail={"job_id": job_id, "error": str(exc)}) from exc
 
 
