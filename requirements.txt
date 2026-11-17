@@ -9,3 +9,4 @@ websockets==17.4
 google-auth==2.62.2
 opencv-python-headless
 requests>=2.32,<3
+yt-dlp-ejs==0.8.0

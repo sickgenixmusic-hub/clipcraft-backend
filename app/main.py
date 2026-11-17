@@ -659,7 +659,7 @@ def process_video(request: VideoRequest, user: dict = Depends(current_user)):
         raw_dir.mkdir(parents=True)
         captioned_dir.mkdir(parents=True)
 
-        command([sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-progress",
+        command([sys.executable, "-m", "yt_dlp", "--js-runtimes", "deno", "--no-playlist", "--no-progress",
 
                  "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
 
