@@ -166,7 +166,8 @@ def transcriber() -> TranscriptionService:
     global _transcriber
 
     if _transcriber is None:
-        _transcriber = TranscriptionService(model_size="large-v3", language=None)
+        model_size = os.environ.get("ATRONIX_WHISPER_MODEL", "small").strip() or "small"
+        _transcriber = TranscriptionService(model_size=model_size, language=None)
 
     return _transcriber
 
@@ -986,7 +987,7 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
         captioned_dir.mkdir(parents=True)
 
         if uploaded_source is not None:
-            shutil.copyfile(uploaded_source, source)
+            uploaded_source.replace(source)
         else:
             command(
                 [sys.executable, "-m", "yt_dlp",
