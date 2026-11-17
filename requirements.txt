@@ -8,3 +8,4 @@ faster-whisper==1.2.1
 websockets==17.4
 google-auth==2.62.2
 opencv-python-headless
+requests>=2.32,<3
