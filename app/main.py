@@ -14,6 +14,9 @@ import logging
 import re
 
 import subprocess
+import shutil
+from tempfile import TemporaryDirectory
+from typing import Literal
 
 import sys
 
@@ -26,7 +29,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-from fastapi import FastAPI, HTTPException, Request, Response, Depends
+from fastapi import FastAPI, HTTPException, Request, Response, Depends, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 
 from fastapi.responses import FileResponse
@@ -66,7 +69,12 @@ app.add_middleware(
 _transcriber = None
 
 
+ExportQuality = Literal["compact", "standard", "high"]
+EXPORT_CRF = {"compact": 24, "standard": 19, "high": 16}
+
+
 class VideoRequest(BaseModel):
+    quality: ExportQuality = "standard"
 
     url: str = Field(min_length=8, max_length=2048)
 
@@ -632,12 +640,43 @@ def source_preview(job_id: str, clip_number: int, user: dict = Depends(current_u
                         headers={"Cache-Control": "private, no-store"})
 
 
+@app.post("/api/process-upload")
+def process_upload(
+    file: UploadFile = File(...),
+    max_clips: int = Form(5, ge=1, le=10),
+    caption_font: str = Form("Montserrat"),
+    caption_style: str = Form("Karaoke"),
+    caption_color: str = Form("#FACC15"),
+    caption_animation: str = Form("pop"),
+    quality: ExportQuality = Form("standard"),
+    user: dict = Depends(current_user),
+):
+    if not file.filename or not file.filename.lower().endswith(".mp4"):
+        raise HTTPException(400, "Upload an MP4 video")
+
+    request = VideoRequest(
+        url="mp4-upload",
+        max_clips=max_clips,
+        caption_font=caption_font,
+        caption_style=caption_style,
+        caption_color=caption_color,
+        caption_animation=caption_animation,
+        quality=quality,
+    )
+    with TemporaryDirectory(prefix="upload_", dir=JOBS) as upload_dir:
+        source_file = Path(upload_dir) / "source_video.mp4"
+        with source_file.open("wb") as output:
+            shutil.copyfileobj(file.file, output, length=1024 * 1024)
+        return _process_video(request, user, source_file)
+
+
 @app.post("/api/process-video")
-
 def process_video(request: VideoRequest, user: dict = Depends(current_user)):
+    return _process_video(request, user)
 
-    if not valid_youtube_url(request.url):
 
+def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | None = None):
+    if uploaded_source is None and not valid_youtube_url(request.url):
         raise HTTPException(400, "Use a valid HTTPS YouTube URL")
 
     job_id = uuid.uuid4().hex
@@ -659,13 +698,18 @@ def process_video(request: VideoRequest, user: dict = Depends(current_user)):
         raw_dir.mkdir(parents=True)
         captioned_dir.mkdir(parents=True)
 
-        command([sys.executable, "-m", "yt_dlp", "--js-runtimes", "deno", "--no-playlist", "--no-progress",
-
+        if uploaded_source is not None:
+            shutil.copyfile(uploaded_source, source)
+        else:
+            command(
+                [sys.executable, "-m", "yt_dlp",
+                 "--js-runtimes", "deno",
+                 "--no-playlist", "--no-progress",
                  "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
-
-                 "--merge-output-format", "mp4", "-o", source, request.url],
-
-                "YouTube download", 900)
+                 "--merge-output-format", "mp4",
+                 "-o", source, request.url],
+                "YouTube download", 900
+            )
 
         source_info = probe(source)
 
@@ -744,7 +788,7 @@ def process_video(request: VideoRequest, user: dict = Depends(current_user)):
 
                      "-i", source, "-t", end - start, "-map", "0:v:0", "-map", "0:a?",
 
-                     "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                     "-c:v", "libx264", "-preset", "medium", "-crf", str(min(18, EXPORT_CRF[request.quality])),
 
                      "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
                      "-movflags", "+faststart", raw],
@@ -797,7 +841,7 @@ def process_video(request: VideoRequest, user: dict = Depends(current_user)):
 
                      "-vf", ",".join(filters), "-c:v", "libx264", "-preset", "medium",
 
-                     "-crf", "19", "-pix_fmt", "yuv420p", "-c:a", "copy",
+                     "-crf", str(EXPORT_CRF[request.quality]), "-pix_fmt", "yuv420p", "-c:a", "copy",
                      "-movflags", "+faststart", final],
 
                     f"Caption clip {index}", 300)
@@ -986,7 +1030,8 @@ def download_edited_clip(job_id: str, filename: str, user: dict = Depends(curren
         ).fetchone()
 
     if owner is None or owner[0] != user["sub"]:
-        raise HTTPException(404, "Edited clip not found")
+      raise HTTPException(404, "Edited clip not found")
+    path = JOBS / job_id / "edited" / filename
     if not path.is_file():
         raise HTTPException(404, "Edited clip not found")
     return FileResponse(path, media_type="video/mp4", filename=filename)
