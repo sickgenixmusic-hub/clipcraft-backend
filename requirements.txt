@@ -1,0 +1,10 @@
+
+fastapi==0.162.6
+uvicorn==0.54.0
+pydantic==2.14.3
+python-multipart==0.0.33
+yt-dlp==2026.10.26
+faster-whisper==1.2.1
+websockets==17.4
+google-auth==2.62.2
+opencv-python-headless

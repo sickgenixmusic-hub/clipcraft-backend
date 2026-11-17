@@ -1,0 +1,18 @@
+.env
+.env.*
+*.sqlite3
+*.sqlite3-*
+downloads/
+__pycache__/
+*.pyc
+venv/
+venv312/
+.venv/
+# Local test files
+test_audio.mp3
+installed_packages.txt
+
+# Backup code files
+app/main_backup*
+app/main_working.py.txt
+app/workers/highlight_detector_old.py

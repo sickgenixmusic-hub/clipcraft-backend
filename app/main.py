@@ -1,0 +1,1085 @@
+"""AI Creator Studio backend. Run: python -m uvicorn app.main:app --host 127.0.0.1 --port 8001"""
+
+from __future__ import annotations
+
+
+import json
+import os
+import hmac
+import hashlib
+import base64
+
+import logging
+
+import re
+
+import subprocess
+
+import sys
+
+import uuid
+import time
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+from urllib.parse import urlparse
+
+
+from fastapi import FastAPI, HTTPException, Request, Response, Depends
+from fastapi.middleware.cors import CORSMiddleware
+
+from fastapi.responses import FileResponse
+
+from pydantic import BaseModel, Field
+from app.services.transcription import TranscriptionService
+from app.workers.highlight_detector import detect_highlights
+from app.auto_edit import auto_frame
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+DOWNLOADS = BASE_DIR / "downloads"
+
+DOWNLOADS.mkdir(parents=True, exist_ok=True)
+
+JOBS = DOWNLOADS / "jobs"
+
+JOBS.mkdir(parents=True, exist_ok=True)
+
+log = logging.getLogger("creator_studio")
+
+app = FastAPI(title="AI Creator Studio - Local MVP", version="2.1")
+app.add_middleware(
+    CORSMiddleware,
+   allow_origins=[
+    "http://127.0.0.1:5175",
+    "http://localhost:5175",
+    "https://clipcraft-ai-studio.pages.dev",
+],
+
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+)
+
+_transcriber = None
+
+
+class VideoRequest(BaseModel):
+
+    url: str = Field(min_length=8, max_length=2048)
+
+    max_clips: int = Field(default=5, ge=1, le=10)
+
+
+    caption_font: str = "Montserrat"
+
+    caption_style: str = "Karaoke"
+
+    caption_color: str = "#FACC15"
+
+    caption_language: str = "auto"
+
+    caption_animation: str = "pop"
+
+def command(args: list, step: str, timeout: int = 600) -> str:
+
+    try:
+
+        result = subprocess.run([str(a) for a in args], capture_output=True, text=True,
+
+                                encoding="utf-8", errors="replace", timeout=timeout)
+
+    except FileNotFoundError as exc:
+
+        raise RuntimeError(f"{step}: missing executable: {args[0]}") from exc
+
+    except subprocess.TimeoutExpired as exc:
+
+        raise RuntimeError(f"{step}: timed out after {timeout} seconds") from exc
+
+    if result.returncode:
+
+        raise RuntimeError(f"{step} failed: {(result.stderr or result.stdout)[-2500:]}")
+
+    return result.stdout
+
+
+def probe(path: Path) -> dict:
+
+    if not path.is_file() or path.stat().st_size < 1024:
+
+        raise RuntimeError(f"Missing or empty media file: {path.name}")
+
+    output = command(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+
+                      "-show_entries", "stream=codec_type", "-of", "json", path],
+
+                     f"Inspect {path.name}", 30)
+
+    data = json.loads(output)
+
+    streams = {s.get("codec_type") for s in data.get("streams", [])}
+
+    try:
+
+        duration = float(data.get("format", {}).get("duration", 0))
+
+    except (ValueError, TypeError):
+
+        duration = 0
+
+    if duration <= 0 or "video" not in streams:
+
+        raise RuntimeError(f"Invalid video (duration/stream): {path.name}")
+
+    return {"duration": duration, "streams": streams}
+
+
+def transcriber() -> TranscriptionService:
+    global _transcriber
+
+    if _transcriber is None:
+        _transcriber = TranscriptionService(model_size="large-v3", language=None)
+
+    return _transcriber
+
+
+def metadata(text: str, index: int) -> dict:
+
+    cleaned = " ".join(text.split()).strip() or "Interesting video highlight"
+
+    words = re.findall(r"\w+", cleaned, flags=re.UNICODE)
+
+    title = " ".join(words[:11]).strip() or f"Video Highlight {index}"
+
+    title = title[:75].strip()
+
+    return {
+
+        "youtube": {
+
+            "title": f"{title} #Shorts"[:100],
+
+            "description": f"{cleaned[:350]}\n\n#Shorts #YouTubeShorts #Creator",
+
+            "tags": ["shorts", "youtube shorts", "video clips", "creator"],
+
+        },
+
+        "instagram": {
+
+            "caption": f"{cleaned[:350]}\n\n#Reels #InstagramReels #Creator",
+
+            "hashtags": ["#Reels", "#InstagramReels", "#Creator"],
+
+        },
+
+    }
+
+
+def valid_youtube_url(value: str) -> bool:
+
+    parsed = urlparse(value.strip())
+
+    host = (parsed.hostname or "").lower()
+
+    return parsed.scheme == "https" and host in {
+
+        "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtu.be"
+
+    }
+
+
+def ass_time(seconds: float) -> str:
+
+    centiseconds = max(0, round(seconds * 100))
+
+    hours, rem = divmod(centiseconds, 360000)
+
+    minutes, rem = divmod(rem, 6000)
+
+    secs, cs = divmod(rem, 100)
+
+    return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
+
+
+def ass_escape(value: str) -> str:
+
+    return (value.replace("\\", "\\\\")
+
+                 .replace("{", "\\{").replace("}", "\\}")
+
+                 .replace("\r", " ").replace("\n", " "))
+
+
+def make_karaoke_ass(
+    transcript: dict,
+    clip_start: float,
+    clip_end: float,
+    path: Path,
+    caption_font: str = "Montserrat",
+    caption_style: str = "Karaoke",
+    caption_color: str = "#FACC15",
+    caption_animation: str = "pop",
+) -> bool:
+    """Build timed ASS captions from Whisper word timestamps."""
+    words = []
+    for item in transcript.get("words", []):
+        try:
+            a, b = float(item["start"]), float(item["end"])
+            word = str(item["word"]).strip()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not word or b <= clip_start or a >= clip_end or b <= a:
+            continue
+        a = max(0.0, max(a, clip_start) - clip_start)
+        b = min(b, clip_end) - clip_start
+
+        if b - a >= 0.01:
+            words.append((a, b, word))
+
+    words.sort(key=lambda w: w[0])
+    if not words:
+        return False
+
+    allowed_styles = {
+        "Karaoke",
+        "Viral Shorts",
+        "Creator Style",
+        "Minimal Style",
+    }
+    caption_style = (
+        caption_style if caption_style in allowed_styles else "Karaoke"
+    )
+
+    allowed_fonts = {"Montserrat", "Poppins", "Anton", "Inter"}
+    font = caption_font if caption_font in allowed_fonts else "Montserrat"
+    style_sizes = {
+        "Karaoke": 46,
+        "Viral Shorts": 54,
+        "Creator Style": 58,
+        "Minimal Style": 42,
+    }
+    font_size = style_sizes[caption_style]
+    # Long Indic-script words need additional width; keep subtitles inside safe margins.
+    if any("\u0900" <= w[2][0] <= "\u097f" for w in words if w[2]):
+        font_size = min(font_size, 46)
+    style_colors = {
+        "Viral Shorts": "#FACC15",
+        "Creator Style": "#A855F7",
+        "Minimal Style": "#FFFFFF",
+    }
+
+    if caption_style in style_colors:
+        caption_color = style_colors[caption_style]
+    color = caption_color.lstrip("#")
+    if len(color) != 6 or any(c not in "0123456789abcdefABCDEF" for c in color):
+        color = "FACC15"
+    ass_color = f"&H00{color[4:6]}{color[2:4]}{color[0:2]}".upper()
+    if caption_style == "Minimal Style":
+        ass_color = "&H00FFFFFF"
+
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: 720
+PlayResY: 1280
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Karaoke,{font},{font_size},{ass_color},&H00FFFFFF,&H00101010,&H80000000,1,0,0,0,100,100,0,0,1,3,1,2,76,76,255,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    animation_tags = {
+        "none": "",
+        "pop": r"{\fscx70\fscy70\t(0,180,\fscx110\fscy110)\t(180,280,\fscx100\fscy100)}",
+        "zoom_in": r"{\fscx60\fscy60\t(0,300,\fscx100\fscy100)}",
+        "zoom_out": r"{\fscx140\fscy140\t(0,300,\fscx100\fscy100)}",
+        "bounce": r"{\fscy60\t(0,150,\fscy120)\t(150,300,\fscy100)}",
+        "fade_in": r"{\fad(250,0)}",
+    }
+    animation = animation_tags.get(caption_animation, "")
+    if caption_style == "Karaoke":
+        animation = ""
+    if caption_style == "Minimal Style":
+        animation = animation_tags["fade_in"]
+    elif caption_style == "Viral Shorts":
+        animation = animation_tags["pop"]
+    elif caption_style == "Creator Style":
+        animation = animation_tags["bounce"]
+    groups = []
+    current = []
+    for word in words:
+        if current and (
+            len(current) >= 3
+            or word[0] - current[-1][1] > 0.75
+            or sum(len(x[2]) for x in current) + len(word[2]) > 19
+        ):
+            groups.append(current)
+            current = []
+        current.append(word)
+    if current:
+        groups.append(current)
+    highlight_colors = {
+        "Viral Shorts": "&H0000FFFF",
+        "Creator Style": "&H00FF00FF",
+    }
+    highlight_color = highlight_colors.get(caption_style)
+
+    
+
+    events = []
+    for group in groups:
+        group_start = group[0][0]
+        group_end = max(w[1] for w in group)
+        cursor = group_start
+        chunks = []
+        for a, b, word in group:
+            gap_cs = round(max(0, a - cursor) * 100)
+            if gap_cs and caption_style != "Minimal Style":
+                chunks.append(f"{{\\k{gap_cs}}}")
+            duration_cs = max(1, round((b - max(a, cursor)) * 100))
+            if caption_style == "Minimal Style":
+                chunks.append(f"{ass_escape(word)} ")
+                cursor = max(cursor, b)
+                continue
+            if highlight_color:
+                chunks.append(
+                    f"{{\\1c{highlight_color}\\2c&H00FFFFFF\\kf{duration_cs}}}"
+                    f"{ass_escape(word)} "
+                )
+            else:
+                chunks.append(f"{{\\kf{duration_cs}}}{ass_escape(word)} ")
+            cursor = max(cursor, b)
+        events.append(
+            f"Dialogue: 0,{ass_time(group_start)},{ass_time(group_end)},Karaoke,,0,0,0,,{animation}{''.join(chunks).rstrip()}"
+        )
+    path.write_text(header + "\n".join(events) + "\n", encoding="utf-8-sig")
+    return True
+
+
+def ffmpeg_filter_path(path: Path) -> str:
+
+    # FFmpeg filtergraph path escaping on Windows: forward slashes, escaped drive colon.
+
+    return str(path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+# Google ID tokens are verified server-side; no OAuth client secret is required.
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+SESSION_SECRET = os.environ.get("CLIPCRAFT_SESSION_SECRET", "").strip()
+SESSION_COOKIE = "clipcraft_session"
+
+
+def _sign(payload: str) -> str:
+    signature = hmac.new(SESSION_SECRET.encode(), payload.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(signature).decode().rstrip("=")
+
+
+def _encode_session(user: dict) -> str:
+    data = {"sub": user["sub"], "email": user.get("email", ""),
+            "name": user.get("name", ""), "picture": user.get("picture", ""),
+            "exp": int(time.time()) + 24 * 3600}
+    payload = base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
+    return f"{payload}.{_sign(payload)}"
+
+
+def current_user(request: Request) -> dict:
+    if not SESSION_SECRET:
+        raise HTTPException(503, "Authentication is not configured on the server")
+    token = request.cookies.get(SESSION_COOKIE, "")
+    try:
+        payload, signature = token.split(".", 1)
+        if not hmac.compare_digest(_sign(payload), signature):
+            raise ValueError("Invalid signature")
+        user = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        if not isinstance(user, dict) or not user.get("sub") or int(user["exp"]) <= time.time():
+            raise ValueError("Expired session")
+        return user
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(401, "Sign in with Google to continue")
+
+
+# Local MVP subscription ledger. Pro status must be granted only after verified payment.
+PLAN_DB = BASE_DIR / "clipcraft_plans.sqlite3"
+PLAN_LIMITS = {"free": 5, "pro": 100}
+
+
+def _plan_connection():
+    db = sqlite3.connect(PLAN_DB, timeout=30)
+    db.execute("PRAGMA busy_timeout=30000")
+    db.execute("CREATE TABLE IF NOT EXISTS accounts (user_id TEXT PRIMARY KEY, plan TEXT NOT NULL DEFAULT 'free', pro_until TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS clip_usage (job_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, month TEXT NOT NULL, clips INTEGER NOT NULL, state TEXT NOT NULL)")
+    return db
+
+
+def _monthly_plan(user_id: str) -> dict:
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    with _plan_connection() as db:
+        db.execute("INSERT OR IGNORE INTO accounts (user_id) VALUES (?)", (user_id,))
+        row = db.execute("SELECT plan, pro_until FROM accounts WHERE user_id=?", (user_id,)).fetchone()
+        plan = "pro" if row[0] == "pro" and row[1] and row[1] > datetime.now(timezone.utc).isoformat() else "free"
+        used = db.execute("SELECT COALESCE(SUM(clips),0) FROM clip_usage WHERE user_id=? AND month=? AND state IN ('reserved','completed')", (user_id, month)).fetchone()[0]
+    return {"plan": plan, "monthly_limit": PLAN_LIMITS[plan], "used": used, "remaining": max(0, PLAN_LIMITS[plan] - used), "month_utc": month}
+
+
+def _reserve_clips(user_id: str, job_id: str, count: int) -> None:
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    with _plan_connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT OR IGNORE INTO accounts (user_id) VALUES (?)", (user_id,))
+        row = db.execute("SELECT plan, pro_until FROM accounts WHERE user_id=?", (user_id,)).fetchone()
+        plan = "pro" if row[0] == "pro" and row[1] and row[1] > datetime.now(timezone.utc).isoformat() else "free"
+        used = db.execute("SELECT COALESCE(SUM(clips),0) FROM clip_usage WHERE user_id=? AND month=? AND state IN ('reserved','completed')", (user_id, month)).fetchone()[0]
+        if used + count > PLAN_LIMITS[plan]:
+            raise HTTPException(403, f"{plan.title()} plan allows {PLAN_LIMITS[plan]} clips per UTC month; {max(0, PLAN_LIMITS[plan] - used)} remaining")
+        db.execute("INSERT INTO clip_usage (job_id,user_id,month,clips,state) VALUES (?,?,?,?,?)", (job_id,user_id,month,count,'reserved'))
+
+
+def _finish_clips(job_id: str, count: int, success: bool) -> None:
+    with _plan_connection() as db:
+        db.execute("UPDATE clip_usage SET clips=?,state=? WHERE job_id=?", (count if success else 0, 'completed' if success else 'failed', job_id))
+
+
+@app.get("/api/account/plan")
+def account_plan(user: dict = Depends(current_user)):
+    return _monthly_plan(user["sub"])
+
+
+class GoogleLoginRequest(BaseModel):
+    credential: str = Field(min_length=50, max_length=10000)
+
+
+@app.post("/api/auth/google")
+def google_login(body: GoogleLoginRequest, response: Response):
+    if not GOOGLE_CLIENT_ID or not SESSION_SECRET or len(SESSION_SECRET) < 32:
+        raise HTTPException(503, "Set GOOGLE_CLIENT_ID and a strong CLIPCRAFT_SESSION_SECRET")
+    try:
+        from google.oauth2 import id_token
+        from google.auth.transport import requests as google_requests
+    except ImportError as exc:
+        raise HTTPException(503, "Install google-auth in the backend environment") from exc
+    try:
+        claims = id_token.verify_oauth2_token(body.credential, google_requests.Request(), GOOGLE_CLIENT_ID)
+    except Exception as exc:
+        raise HTTPException(401, "Google sign-in verification failed") from exc
+    if claims.get("iss") not in ("accounts.google.com", "https://accounts.google.com") or not claims.get("email_verified") or not claims.get("sub"):
+        raise HTTPException(401, "Google account is not verified")
+    user = {k: claims.get(k, "") for k in ("sub", "email", "name", "picture")}
+    response.set_cookie(SESSION_COOKIE, _encode_session(user), max_age=24 * 3600,
+                        httponly=True, secure=os.environ.get("CLIPCRAFT_COOKIE_SECURE", "0") == "1",
+                        samesite="lax", path="/")
+    return {"user": {k: user[k] for k in ("email", "name", "picture")}}
+
+
+@app.get("/api/auth/me")
+def auth_me(user: dict = Depends(current_user)):
+    return {"user": {k: user.get(k, "") for k in ("email", "name", "picture")}}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(response: Response):
+    response.delete_cookie(SESSION_COOKIE, path="/", samesite="lax")
+    return {"status": "signed_out"}
+
+
+@app.get("/")
+
+def root():
+
+    return {"status": "running", "app": "AI Creator Studio", "version": "2.1"}
+
+
+
+@app.get("/api/jobs/history")
+def jobs_history(user: dict = Depends(current_user)):
+    with _plan_connection() as db:
+        rows = db.execute(
+            """
+            SELECT job_id, month, clips
+            FROM clip_usage
+            WHERE user_id = ? AND state = 'completed'
+            ORDER BY rowid DESC
+            LIMIT 100
+            """,
+            (user["sub"],)
+        ).fetchall()
+
+    history = []
+
+    for job_id, month, clip_count in rows:
+        result_path = JOBS / job_id / "result.json"
+
+        if not result_path.is_file():
+            continue
+
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+
+        if result.get("status") != "success":
+            continue
+
+        history.append({
+            "job_id": job_id,
+            "month": month,
+            "total_clips": result.get("total_clips", clip_count),
+            "youtube_url": result.get("youtube_url", ""),
+            "clips": [
+                {
+                    "number": clip.get("number"),
+                    "download_url": clip.get("download_url"),
+                    "start": clip.get("start"),
+                    "end": clip.get("end"),
+                }
+                for clip in result.get("clips", [])
+            ],
+        })
+
+    return {"jobs": history, "total": len(history)}
+
+
+@app.get("/api/jobs/{job_id}")
+def job_details(job_id: str, user: dict = Depends(current_user)):
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(400, "Invalid job ID")
+
+    with _plan_connection() as db:
+        owner = db.execute(
+            "SELECT user_id FROM clip_usage WHERE job_id = ?",
+            (job_id,)
+        ).fetchone()
+
+    if owner is None or owner[0] != user["sub"]:
+        raise HTTPException(404, "Job not found")
+
+    result_path = JOBS / job_id / "result.json"
+
+    if not result_path.is_file():
+        raise HTTPException(404, "Job result not found")
+
+    return json.loads(result_path.read_text(encoding="utf-8"))
+
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+
+        raise HTTPException(400, "Invalid job ID")
+
+    result_path = JOBS / job_id / "result.json"
+
+    if not result_path.is_file():
+
+        raise HTTPException(404, "Job result not found")
+
+
+
+
+@app.get("/api/jobs/{job_id}/clips/{clip_number}")
+
+def download_clip(
+    job_id: str,
+    clip_number: int,
+    user: dict = Depends(current_user)
+):
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(400, "Invalid job ID")
+
+    if not 1 <= clip_number <= 10:
+        raise HTTPException(400, "Invalid clip number")
+
+    with _plan_connection() as db:
+        owner = db.execute(
+            "SELECT user_id FROM clip_usage WHERE job_id = ?",
+            (job_id,)
+        ).fetchone()
+
+    if owner is None or owner[0] != user["sub"]:
+        raise HTTPException(404, "Clip not found")
+
+    clip = (
+        JOBS / job_id / "clips_with_captions"
+        / f"clip_{clip_number}_captioned.mp4"
+    )
+
+    if not clip.is_file():
+        raise HTTPException(404, "Clip not found")
+
+    return FileResponse(
+        clip,
+        media_type="video/mp4",
+        filename=clip.name
+    )
+@app.get("/api/jobs/{job_id}/clips/{clip_number}/source-preview")
+def source_preview(job_id: str, clip_number: int, user: dict = Depends(current_user)):
+    """Stream the uncropped clip for the editor; browser byte-range requests are supported."""
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id) or not 1 <= clip_number <= 10:
+        raise HTTPException(400, "Invalid job or clip ID")
+    # Job IDs are unguessable, but access must still be restricted to the creator.
+    with _plan_connection() as db:
+        owner = db.execute("SELECT user_id FROM clip_usage WHERE job_id=?", (job_id,)).fetchone()
+    if owner is None or owner[0] != user["sub"]:
+        raise HTTPException(404, "Clip not found")
+    raw = JOBS / job_id / "clips" / f"clip_{clip_number}.mp4"
+    if not raw.is_file():
+        raise HTTPException(404, "Original preview not found")
+    return FileResponse(raw, media_type="video/mp4", filename=raw.name,
+                        content_disposition_type="inline",
+                        headers={"Cache-Control": "private, no-store"})
+
+
+@app.post("/api/process-video")
+
+def process_video(request: VideoRequest, user: dict = Depends(current_user)):
+
+    if not valid_youtube_url(request.url):
+
+        raise HTTPException(400, "Use a valid HTTPS YouTube URL")
+
+    job_id = uuid.uuid4().hex
+    _reserve_clips(user["sub"], job_id, request.max_clips)
+
+    job_dir = JOBS / job_id
+
+    raw_dir = job_dir / "clips"
+
+    captioned_dir = job_dir / "clips_with_captions"
+
+    source = job_dir / "source_video.mp4"
+
+    audio = job_dir / "audio.wav"
+
+
+    try:
+        # Directory creation is part of the reserved job: refund on filesystem failure.
+        raw_dir.mkdir(parents=True)
+        captioned_dir.mkdir(parents=True)
+
+        command([sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-progress",
+
+                 "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+
+                 "--merge-output-format", "mp4", "-o", source, request.url],
+
+                "YouTube download", 900)
+
+        source_info = probe(source)
+
+        duration = source_info["duration"]
+
+
+        command(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", source,
+
+                 "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", audio],
+
+                "Audio extraction", 180)
+
+        if not audio.is_file() or audio.stat().st_size < 1024:
+
+            raise RuntimeError("Audio extraction produced an empty file")
+
+
+        whisper_start = time.perf_counter()
+        transcript = transcriber().transcribe(str(audio), language=None)
+        print(
+            f"Whisper Transcription: {time.perf_counter() - whisper_start:.1f} seconds",
+            flush=True
+        )
+
+        (job_dir / "transcript.json").write_text(
+
+            json.dumps(transcript, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        highlights = detect_highlights(transcript, max_highlights=request.max_clips)
+
+        if not highlights:
+
+            raise RuntimeError("No usable highlights detected; try a speech-heavy video")
+
+
+        valid = []
+
+        for h in highlights:
+
+            try:
+
+                start = max(0.0, float(h["start"]))
+
+                end = min(duration, float(h["end"]))
+
+            except (KeyError, ValueError, TypeError):
+
+                continue
+
+            if end - start < 3:
+
+                continue
+
+            valid.append({**h, "start": round(start, 2), "end": round(end, 2)})
+
+        (job_dir / "highlights.json").write_text(
+
+            json.dumps(valid, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if not valid:
+
+            raise RuntimeError("No highlights fall within this video's duration")
+
+
+        generated = []
+
+        for index, h in enumerate(valid, 1):
+
+            start, end = h["start"], h["end"]
+
+            raw = raw_dir / f"clip_{index}.mp4"
+
+            final = captioned_dir / f"clip_{index}_captioned.mp4"
+
+            command(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-ss", start,
+
+                     "-i", source, "-t", end - start, "-map", "0:v:0", "-map", "0:a?",
+
+                     "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+
+                     "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                     "-movflags", "+faststart", raw],
+
+                    f"Cut clip {index}", 300)
+
+            probe(raw)
+
+
+            caption = " ".join(str(h.get("text") or "Highlight").split())[:100]
+
+            filters = [
+
+                "scale=720:1280:force_original_aspect_ratio=increase",
+
+                "crop=720:1280",
+
+                "setsar=1",
+                "format=yuv420p",
+
+            ]
+
+            ass_file = job_dir / f"karaoke_{index}.ass"
+
+            has_captions = make_karaoke_ass(
+
+                transcript,
+
+                start,
+
+                end,
+
+                ass_file,
+
+                caption_font=request.caption_font,
+
+                caption_style=request.caption_style,
+
+                caption_color=request.caption_color,
+
+                caption_animation=request.caption_animation,
+
+            )
+
+            if has_captions:
+
+                filters.append(f"ass=filename='{ffmpeg_filter_path(ass_file)}'")
+
+            command(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", raw,
+
+                     "-vf", ",".join(filters), "-c:v", "libx264", "-preset", "medium",
+
+                     "-crf", "19", "-pix_fmt", "yuv420p", "-c:a", "copy",
+                     "-movflags", "+faststart", final],
+
+                    f"Caption clip {index}", 300)
+
+            probe(final)
+
+            generated.append({
+
+                "number": index, "start": start, "end": end,
+
+                "caption": caption, "file": str(final),
+
+                "download_url": f"/api/jobs/{job_id}/clips/{index}",
+
+                "seo": metadata(caption, index),
+
+            })
+
+
+        result = {"status": "success", "job_id": job_id,
+
+                  "youtube_url": request.url, "source_duration": round(duration, 2),
+
+                  "transcript_language": transcript.get("language", "unknown"),
+
+                  "total_clips": len(generated), "clips": generated,
+                   "caption_settings": {"caption_font": request.caption_font,
+                                        "caption_style": request.caption_style,
+                                        "caption_color": request.caption_color,
+                                        "caption_animation": request.caption_animation},
+
+                  "note": "Karaoke captions use Whisper word timings; review lyric accuracy before publishing."}
+
+        (job_dir / "result.json").write_text(
+
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        _finish_clips(job_id, len(generated), True)
+        return result
+
+    except Exception as exc:
+        # Release reserved credits even for unexpected processing failures.
+        _finish_clips(job_id, 0, False)
+        log.exception("Job %s failed", job_id)
+        try:
+            job_dir.mkdir(parents=True, exist_ok=True)
+            (job_dir / "error.txt").write_text(str(exc), encoding="utf-8")
+        except OSError:
+            log.exception("Could not write error report for job %s", job_id)
+        raise HTTPException(500, detail={"job_id": job_id, "error": str(exc)}) from exc
+
+
+
+
+def _original_clip_and_captions(job_dir: Path, clip_number: int, trim_start: float = 0.0,
+                                trim_end: float | None = None) -> tuple[Path, Path | None, float]:
+    """Use uncropped source segment; rebuild captions after framing, never transform burned text."""
+    raw = job_dir / "clips" / f"clip_{clip_number}.mp4"
+    if not raw.is_file():
+        raise HTTPException(404, "Original clip is unavailable; regenerate the clip for source-based editing")
+    result_file = job_dir / "result.json"
+    transcript_file = job_dir / "transcript.json"
+    if not result_file.is_file() or not transcript_file.is_file():
+        raise HTTPException(404, "Original caption metadata is unavailable")
+    result = json.loads(result_file.read_text(encoding="utf-8"))
+    clips = result.get("clips", [])
+    entry = next((c for c in clips if c.get("number") == clip_number), None)
+    if entry is None:
+        raise HTTPException(404, "Clip metadata not found")
+    original_start = float(entry["start"])
+    clip_duration = probe(raw)["duration"]
+    final_end = min(clip_duration, trim_end if trim_end is not None else clip_duration)
+    if final_end - trim_start < 0.5:
+        raise HTTPException(400, "Trim must retain at least 0.5 seconds")
+    transcript = json.loads(transcript_file.read_text(encoding="utf-8"))
+    settings = result.get("caption_settings", {})
+    caption_path = job_dir / "edited" / f"caption_{clip_number}_{uuid.uuid4().hex[:12]}.ass"
+    has_caption = make_karaoke_ass(
+        transcript, original_start + trim_start, original_start + final_end, caption_path,
+        caption_font=settings.get("caption_font", "Montserrat"),
+        caption_style=settings.get("caption_style", "Karaoke"),
+        caption_color=settings.get("caption_color", "#FACC15"),
+        caption_animation=settings.get("caption_animation", "pop"),
+    )
+    return raw, caption_path if has_caption else None, final_end
+
+
+def _caption_filter(path: Path | None) -> str:
+    return f",ass=filename='{ffmpeg_filter_path(path)}'" if path is not None else ""
+
+class EditRequest(BaseModel):
+    zoom: float = Field(default=1.0, ge=0.5, le=3.0)
+    offset_x: float = Field(default=0.0, ge=-1.0, le=1.0)
+    offset_y: float = Field(default=0.0, ge=-1.0, le=1.0)
+    trim_start: float = Field(default=0.0, ge=0.0)
+    trim_end: float | None = Field(default=None, gt=0.0)
+    aspect: str = "9:16"
+    video_fit: str = Field(default="cover", pattern="^(cover|contain)$")
+
+
+@app.post("/api/jobs/{job_id}/clips/{clip_number}/edit")
+def edit_clip(
+    job_id: str,
+    clip_number: int,
+    request: EditRequest,
+    user: dict = Depends(current_user)
+):
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id) or not 1 <= clip_number <= 10:
+        raise HTTPException(400, "Invalid job or clip ID")
+
+    with _plan_connection() as db:
+        owner = db.execute(
+            "SELECT user_id FROM clip_usage WHERE job_id = ?",
+            (job_id,)
+        ).fetchone()
+
+    if owner is None or owner[0] != user["sub"]:
+        raise HTTPException(404, "Clip not found")
+
+    job_dir = JOBS / job_id
+    edited_dir = job_dir / "edited"
+    edited_dir.mkdir(parents=True, exist_ok=True)
+
+    source, captions, end = _original_clip_and_captions(
+        job_dir, clip_number, request.trim_start, request.trim_end
+    )
+    sizes = {"9:16": (720, 1280), "1:1": (720, 720), "16:9": (1280, 720)}
+    if request.aspect not in sizes:
+        raise HTTPException(400, "Unsupported aspect ratio")
+    width, height = sizes[request.aspect]
+    # Scale to cover the canvas, then crop at the requested normalized position.
+    zoom = request.zoom
+    x = max(-1.0, min(1.0, request.offset_x))
+    y = max(-1.0, min(1.0, request.offset_y))
+    if request.video_fit == "contain" or zoom < 1.0:
+        # Keep the entire source visible at 1x; pad unused canvas space.
+        # Zoom below 1x shows a smaller full frame with black padding.
+        filters = (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"scale=trunc(iw*{zoom:.4f}/2)*2:trunc(ih*{zoom:.4f}/2)*2,"
+            f"crop=w='min(iw,{width})':h='min(ih,{height})':"
+            f"x='(in_w-out_w)*(0.5+({x:.4f})*0.5)':"
+            f"y='(in_h-out_h)*(0.5+({y:.4f})*0.5)',"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+            "setsar=1,format=yuv420p"
+        )
+    else:
+        filters = (
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"scale=trunc(iw*{zoom:.4f}/2)*2:trunc(ih*{zoom:.4f}/2)*2,"
+            f"crop={width}:{height}:"
+            f"x=(in_w-out_w)*(0.5+({x:.4f})*0.5):"
+            f"y=(in_h-out_h)*(0.5+({y:.4f})*0.5),"
+            "setsar=1,format=yuv420p"
+        )
+    filters += _caption_filter(captions)
+    edit_id = uuid.uuid4().hex[:12]
+    target = edited_dir / f"clip_{clip_number}_{edit_id}.mp4"
+    try:
+        command(["ffmpeg", "-hide_banner", "-nostdin", "-y",
+                 "-ss", str(request.trim_start), "-i", source,
+                 "-t", str(end - request.trim_start), "-vf", filters,
+                 "-c:v", "libx264", "-preset", "medium", "-crf", "19",
+                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", target],
+                "Export edited clip", 300)
+        probe(target)
+    except (RuntimeError, OSError, ValueError) as exc:
+        target.unlink(missing_ok=True)
+        raise HTTPException(500, str(exc)) from exc
+    finally:
+        if captions is not None:
+            captions.unlink(missing_ok=True)
+    return {"status": "success", "download_url": f"/api/jobs/{job_id}/edited/{target.name}"}
+
+
+@app.get("/api/jobs/{job_id}/edited/{filename}")
+def download_edited_clip(job_id: str, filename: str, user: dict = Depends(current_user)):
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(400, "Invalid job ID")
+    if not re.fullmatch(r"clip_[1-9][0-9]?_[a-f0-9]{12}\.mp4", filename):
+        raise HTTPException(400, "Invalid file name")
+    with _plan_connection() as db:
+        owner = db.execute(
+            "SELECT user_id FROM clip_usage WHERE job_id = ?",
+            (job_id,)
+        ).fetchone()
+
+    if owner is None or owner[0] != user["sub"]:
+        raise HTTPException(404, "Edited clip not found")
+    if not path.is_file():
+        raise HTTPException(404, "Edited clip not found")
+    return FileResponse(path, media_type="video/mp4", filename=filename)
+
+@app.post("/api/jobs/{job_id}/clips/{clip_number}/auto-edit")
+def auto_edit_clip(job_id: str, clip_number: int, user: dict = Depends(current_user)):
+    with _plan_connection() as db:
+        owner = db.execute(
+            "SELECT user_id FROM clip_usage WHERE job_id = ?",
+            (job_id,)
+        ).fetchone()
+
+    if owner is None or owner[0] != user["sub"]:
+        raise HTTPException(404, "Clip not found")
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(400, "Invalid job ID")
+
+    if not 1 <= clip_number <= 10:
+        raise HTTPException(400, "Invalid clip number")
+
+    clip = (
+        JOBS / job_id / "clips_with_captions"
+        / f"clip_{clip_number}_captioned.mp4"
+    )
+
+    if not clip.is_file():
+        raise HTTPException(404, "Clip not found")
+
+    try:
+        settings = auto_frame(str(clip))
+    except Exception as exc:
+        log.exception("Auto Edit failed")
+        raise HTTPException(500, "Auto Edit failed") from exc
+
+    return {"status": "success", "settings": settings}
+
+
+@app.post("/api/jobs/{job_id}/clips/{clip_number}/magic-edit")
+def magic_edit_clip(job_id: str, clip_number: int, user: dict = Depends(current_user)):
+    """Render a one-click cinematic pass. Does not consume generation credits."""
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id) or not 1 <= clip_number <= 10:
+        raise HTTPException(400, "Invalid job or clip ID")
+    job_dir = JOBS / job_id
+    with _plan_connection() as db:
+        owner = db.execute(
+            "SELECT user_id FROM clip_usage WHERE job_id = ?",
+            (job_id,)
+        ).fetchone()
+
+    if owner is None or owner[0] != user["sub"]:
+        raise HTTPException(404, "Clip not found")
+    edited_dir = job_dir / "edited"
+    edited_dir.mkdir(parents=True, exist_ok=True)
+    source, captions, _ = _original_clip_and_captions(job_dir, clip_number)
+    # The original source remains untouched; each magic render gets its own filename.
+    edited_dir = job_dir / "edited"
+    edited_dir.mkdir(parents=True, exist_ok=True)
+    target = edited_dir / f"clip_{clip_number}_{uuid.uuid4().hex[:12]}.mp4"
+    try:
+        probe(source)
+        # Keep motion deliberately subtle so burned-in captions remain readable.
+        # Crop expressions are evaluated per frame; n is the current frame index.
+        # 1.06x enlargement provides a small safe travel area for gentle panning.
+        vf = (
+            "scale=720:1280:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            "pad=720:1280:(ow-iw)/2:(oh-ih)/2:black,"
+            "scale=trunc(iw*1.06/2)*2:trunc(ih*1.06/2)*2,"
+            "crop=w=trunc(iw/1.06/2)*2:h=trunc(ih/1.06/2)*2:"
+            "x='(in_w-out_w)*(0.5+0.20*sin(n/65))':"
+            "y='(in_h-out_h)*(0.5+0.12*sin(n/90))',"
+            "scale=720:1280:flags=lanczos,"
+            "eq=contrast=1.045:saturation=1.08:brightness=0.005,"
+            "unsharp=5:5:0.35:3:3:0.0,format=yuv420p"
+        )
+        vf += _caption_filter(captions)
+        command([
+            "ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", source,
+            "-map", "0:v:0", "-map", "0:a?", "-vf", vf,
+            "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", target,
+        ], "One-click cinematic render", 600)
+        probe(target)
+    except (RuntimeError, OSError, ValueError) as exc:
+        target.unlink(missing_ok=True)
+        log.exception("Magic Edit failed for job %s clip %s", job_id, clip_number)
+        raise HTTPException(500, "Magic Edit export failed; check backend logs") from exc
+    finally:
+        if captions is not None:
+            captions.unlink(missing_ok=True)
+    return {
+        "status": "success",
+        "download_url": f"/api/jobs/{job_id}/edited/{target.name}",
+        "effects": ["gentle pan", "subtle zoom", "color enhancement", "audio leveling"],
+    }
