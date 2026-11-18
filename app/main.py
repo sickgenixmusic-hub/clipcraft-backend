@@ -23,6 +23,7 @@ import sys
 
 import uuid
 import time
+from threading import Lock
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -160,6 +161,9 @@ def probe(path: Path) -> dict:
         raise RuntimeError(f"Invalid video (duration/stream): {path.name}")
 
     return {"duration": duration, "streams": streams}
+
+
+_transcription_lock = Lock()
 
 
 def transcriber() -> TranscriptionService:
@@ -982,6 +986,12 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
     audio = job_dir / "audio.wav"
 
 
+    started_at = time.perf_counter()
+
+    def report_stage(stage: str) -> None:
+        elapsed = time.perf_counter() - started_at
+        print(f"Job {job_id}: {stage} (+{elapsed:.1f}s)", flush=True)
+
     try:
         # Directory creation is part of the reserved job: refund on filesystem failure.
         raw_dir.mkdir(parents=True)
@@ -1000,9 +1010,11 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
                 "YouTube download", 900
             )
 
+        report_stage("Source ready")
         source_info = probe(source)
-
         duration = source_info["duration"]
+        if "audio" not in source_info["streams"]:
+            raise HTTPException(422, "This video has no audio track. Upload a video with speech for AI captions.")
 
 
         command(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", source,
@@ -1016,12 +1028,17 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
             raise RuntimeError("Audio extraction produced an empty file")
 
 
-        whisper_start = time.perf_counter()
-        transcript = transcriber().transcribe(str(audio), language=None)
-        print(
-            f"Whisper Transcription: {time.perf_counter() - whisper_start:.1f} seconds",
-            flush=True
-        )
+        report_stage("Audio extracted")
+        if not _transcription_lock.acquire(blocking=False):
+            raise HTTPException(503, "Another video is being transcribed. Try again shortly.")
+        try:
+            report_stage("Loading Whisper")
+            model = transcriber()
+            report_stage("Whisper ready; transcription started")
+            transcript = model.transcribe(str(audio), language=None)
+            report_stage("Transcription complete")
+        finally:
+            _transcription_lock.release()
 
         (job_dir / "transcript.json").write_text(
 
@@ -1063,6 +1080,7 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
             raise RuntimeError("No highlights fall within this video's duration")
 
 
+        report_stage("Highlights selected; rendering started")
         generated = []
 
         for index, h in enumerate(valid, 1):
@@ -1151,6 +1169,7 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
                     f"Caption clip {index}", 300)
 
             probe(final)
+            report_stage(f"Clip {index} rendered")
 
             generated.append({
 
@@ -1187,8 +1206,12 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
         _finish_clips(job_id, len(generated), True)
+        report_stage("Ready for download")
         return result
 
+    except HTTPException:
+        _finish_clips(job_id, 0, False)
+        raise
     except Exception as exc:
         # Release reserved credits even for unexpected processing failures.
         _finish_clips(job_id, 0, False)
