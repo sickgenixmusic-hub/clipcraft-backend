@@ -1468,6 +1468,7 @@ def magic_edit_clip(job_id: str, clip_number: int, user: dict = Depends(current_
     edited_dir.mkdir(parents=True, exist_ok=True)
     target = edited_dir / f"clip_{clip_number}_{uuid.uuid4().hex[:12]}.mp4"
     try:
+        log.warning("Magic Edit started for job %s clip %s", job_id, clip_number)
         probe(source)
         # Keep motion deliberately subtle so burned-in captions remain readable.
         # Crop expressions are evaluated per frame; n is the current frame index.
@@ -1488,11 +1489,12 @@ def magic_edit_clip(job_id: str, clip_number: int, user: dict = Depends(current_
             "ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", source,
             "-map", "0:v:0", "-map", "0:a?", "-vf", vf,
             "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart", target,
-        ], "One-click cinematic render", 600)
+        ], "One-click cinematic render", 75)
         probe(target)
+        log.warning("Magic Edit completed for job %s clip %s", job_id, clip_number)
     except (RuntimeError, OSError, ValueError) as exc:
         target.unlink(missing_ok=True)
         log.exception("Magic Edit failed for job %s clip %s", job_id, clip_number)
