@@ -1272,6 +1272,10 @@ def _caption_filter(path: Path | None) -> str:
     return f",ass=filename='{ffmpeg_filter_path(path)}'" if path is not None else ""
 
 class EditRequest(BaseModel):
+    background: Literal["black", "white", "blur"] = "black"
+    visual_effect: Literal["original", "lofi", "sad", "romantic", "mono", "vivid"] = "original"
+    title_style: Literal["light", "dark"] = "light"
+    top_title: str = Field(default="", max_length=80)
     zoom: float = Field(default=1.0, ge=0.5, le=3.0)
     offset_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     offset_y: float = Field(default=0.0, ge=-1.0, le=1.0)
@@ -1318,15 +1322,27 @@ def edit_clip(
     if request.video_fit == "contain" or zoom < 1.0:
         # Keep the entire source visible at 1x; pad unused canvas space.
         # Zoom below 1x shows a smaller full frame with black padding.
-        filters = (
+        foreground = (
             f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
             f"scale=trunc(iw*{zoom:.4f}/2)*2:trunc(ih*{zoom:.4f}/2)*2,"
             f"crop=w='min(iw,{width})':h='min(ih,{height})':"
             f"x='(in_w-out_w)*(0.5+({x:.4f})*0.5)':"
-            f"y='(in_h-out_h)*(0.5+({y:.4f})*0.5)',"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
-            "setsar=1,format=yuv420p"
+            f"y='(in_h-out_h)*(0.5+({y:.4f})*0.5)',setsar=1"
         )
+        px, py = 0.5 + x * 0.5, 0.5 + y * 0.5
+        if request.background == "blur":
+            filters = (
+                "split[back][front];"
+                f"[back]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},boxblur=18:2,setsar=1[blurred];"
+                f"[front]{foreground}[sharp];"
+                f"[blurred][sharp]overlay=(W-w)*{px:.6f}:(H-h)*{py:.6f},format=yuv420p"
+            )
+        else:
+            filters = (
+                f"{foreground},pad={width}:{height}:(ow-iw)*{px:.6f}:(oh-ih)*{py:.6f}:"
+                f"{request.background},format=yuv420p"
+            )
     else:
         filters = (
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
@@ -1336,13 +1352,34 @@ def edit_clip(
             f"y=(in_h-out_h)*(0.5+({y:.4f})*0.5),"
             "setsar=1,format=yuv420p"
         )
+    looks = {
+        "lofi": "eq=contrast=0.90:brightness=0.04:saturation=0.76,colorbalance=rs=0.05:bs=-0.05",
+        "sad": "eq=contrast=0.92:brightness=-0.04:saturation=0.48,colorbalance=bs=0.07",
+        "romantic": "eq=contrast=0.94:brightness=0.05:saturation=1.14,colorbalance=rs=0.08:gs=-0.03",
+        "mono": "hue=s=0",
+        "vivid": "eq=contrast=1.15:saturation=1.35",
+    }
+    look = looks.get(request.visual_effect)
+    if look:
+        filters = f"{look},{filters}"
     filters += _caption_filter(captions)
     edit_id = uuid.uuid4().hex[:12]
     target = edited_dir / f"clip_{clip_number}_{edit_id}.mp4"
+    title_file = edited_dir / f"title_{edit_id}.txt"
     try:
+        title = " ".join(request.top_title.split())
+        if title:
+            from textwrap import fill
+            title_file.write_text(fill(title, width=28), encoding="utf-8")
+            title_path = ffmpeg_filter_path(title_file)
+            font_color, box_color = ("black", "white@0.95") if request.title_style == "light" else ("white", "black@0.72")
+            filters += (
+                f",drawtext=textfile='{title_path}':expansion=none:fontcolor={font_color}:"
+                f"fontsize=w/20:x=(w-tw)/2:y=h*0.07:box=1:boxcolor={box_color}:boxborderw=10"
+            )
         command(["ffmpeg", "-hide_banner", "-nostdin", "-y",
                  "-ss", str(request.trim_start), "-i", source,
-                 "-t", str(end - request.trim_start), "-vf", filters,
+                 "-t", str(end - request.trim_start), "-filter_threads", "2", "-vf", filters,
                  "-c:v", "libx264", "-preset", "medium", "-crf", "19",
                  "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", target],
                 "Export edited clip", 300)
@@ -1351,6 +1388,7 @@ def edit_clip(
         target.unlink(missing_ok=True)
         raise HTTPException(500, str(exc)) from exc
     finally:
+        title_file.unlink(missing_ok=True)
         if captions is not None:
             captions.unlink(missing_ok=True)
     return {"status": "success", "download_url": f"/api/jobs/{job_id}/edited/{target.name}"}
