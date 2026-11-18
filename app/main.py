@@ -1473,22 +1473,22 @@ def magic_edit_clip(job_id: str, clip_number: int, user: dict = Depends(current_
         # Crop expressions are evaluated per frame; n is the current frame index.
         # 1.06x enlargement provides a small safe travel area for gentle panning.
         vf = (
-            "scale=720:1280:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-            "pad=720:1280:(ow-iw)/2:(oh-ih)/2:black,"
+            "scale=540:960:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            "pad=540:960:(ow-iw)/2:(oh-ih)/2:black,"
             "scale=trunc(iw*1.06/2)*2:trunc(ih*1.06/2)*2,"
             "crop=w=trunc(iw/1.06/2)*2:h=trunc(ih/1.06/2)*2:"
             "x='(in_w-out_w)*(0.5+0.20*sin(n/65))':"
             "y='(in_h-out_h)*(0.5+0.12*sin(n/90))',"
-            "scale=720:1280:flags=lanczos,"
+            "scale=540:960:flags=bilinear,"
             "eq=contrast=1.045:saturation=1.08:brightness=0.005,"
-            "unsharp=5:5:0.35:3:3:0.0,format=yuv420p"
+            "format=yuv420p"
         )
         vf += _caption_filter(captions)
         command([
             "ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", source,
-            "-map", "0:v:0", "-map", "0:a?", "-vf", vf,
-            "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-map", "0:v:0", "-map", "0:a?", "-filter_threads", "2", "-vf", vf,
+            "-af", "acompressor=threshold=0.125:ratio=2:makeup=1.25,alimiter=limit=0.95:level=0",
+            "-c:v", "libx264", "-threads:v", "2", "-preset", "superfast", "-crf", "21",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart", target,
         ], "One-click cinematic render", 75)
