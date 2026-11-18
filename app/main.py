@@ -1157,10 +1157,10 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
 
             audio_options = ["-c:a", "copy"]
             if request.cinematic:
-                audio_options = ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k"]
+                audio_options = ["-af", "acompressor=threshold=0.125:ratio=2:makeup=1.25,alimiter=limit=0.95:level=0", "-c:a", "aac", "-b:a", "192k"]
             command(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-filter_threads", "2", "-i", raw,
 
-                     "-vf", ",".join(filters), "-c:v", "libx264", "-threads:v", "2", "-preset", "fast",
+                     "-vf", ",".join(filters), "-c:v", "libx264", "-threads:v", "2", "-preset", "veryfast",
 
                      "-crf", str(EXPORT_CRF[request.quality]), "-pix_fmt", "yuv420p", *audio_options,
                      "-movflags", "+faststart", final],
