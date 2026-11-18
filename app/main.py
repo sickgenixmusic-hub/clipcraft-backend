@@ -166,7 +166,8 @@ def transcriber() -> TranscriptionService:
     global _transcriber
 
     if _transcriber is None:
-        model_size = os.environ.get("ATRONIX_WHISPER_MODEL", "small").strip() or "small"
+        model_size = os.environ.get("ATRONIX_WHISPER_MODEL", "base").strip() or "base"
+        log.info("Initializing Whisper model %s", model_size)
         _transcriber = TranscriptionService(model_size=model_size, language=None)
 
     return _transcriber
@@ -1076,7 +1077,7 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
 
                      "-i", source, "-t", end - start, "-map", "0:v:0", "-map", "0:a?",
 
-                     "-c:v", "libx264", "-preset", "veryfast", "-crf", str(min(18, EXPORT_CRF[request.quality])),
+                     "-c:v", "libx264", "-threads:v", "2", "-preset", "veryfast", "-crf", str(min(18, EXPORT_CRF[request.quality])),
 
                      "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
                      "-movflags", "+faststart", raw],
@@ -1140,9 +1141,9 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
             audio_options = ["-c:a", "copy"]
             if request.cinematic:
                 audio_options = ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k"]
-            command(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", raw,
+            command(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-filter_threads", "2", "-i", raw,
 
-                     "-vf", ",".join(filters), "-c:v", "libx264", "-preset", "fast",
+                     "-vf", ",".join(filters), "-c:v", "libx264", "-threads:v", "2", "-preset", "fast",
 
                      "-crf", str(EXPORT_CRF[request.quality]), "-pix_fmt", "yuv420p", *audio_options,
                      "-movflags", "+faststart", final],
@@ -1203,7 +1204,10 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
                 "code": "youtube_download_failed",
                 "message": "YouTube download failed. Upload an MP4 to continue.",
             }) from exc
-        raise HTTPException(500, detail={"job_id": job_id, "error": str(exc)}) from exc
+        raise HTTPException(500, detail={
+            "job_id": job_id,
+            "message": f"Clip processing failed. Job ID: {job_id}.",
+        }) from exc
 
 
 
