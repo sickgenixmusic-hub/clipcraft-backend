@@ -1379,7 +1379,7 @@ def edit_clip(
         command(["ffmpeg", "-hide_banner", "-nostdin", "-y",
                  "-ss", str(request.trim_start), "-i", source,
                  "-t", str(end - request.trim_start), "-filter_threads", "2", "-vf", filters,
-                 "-c:v", "libx264", "-preset", "medium", "-crf", "19",
+                 "-c:v", "libx264", "-threads:v", "2", "-preset", "veryfast", "-crf", "19",
                  "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", target],
                 "Export edited clip", 300)
         probe(target)
