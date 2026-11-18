@@ -764,8 +764,6 @@ def generate_seo(
         raise HTTPException(404, "Clip not found")
 
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(503, "SEO generation requires OPENAI_API_KEY on the backend")
 
     start, end = clip["start"], clip["end"]
     transcript_file = JOBS / job_id / "transcript.json"
@@ -780,8 +778,25 @@ def generate_seo(
             except (KeyError, TypeError, ValueError):
                 continue
         excerpt = " ".join(words).strip() or excerpt
-    if not excerpt:
+    if not excerpt.strip():
         raise HTTPException(422, "The clip has no transcript for SEO generation")
+
+    if not api_key:
+        excerpt = " ".join(excerpt.split())
+        words = excerpt.split()
+        title = " ".join(words[:12])[:100].rstrip(" ,;:") or "Video highlight"
+        tags = list(dict.fromkeys(
+            f"{left} {right}".casefold()
+            for left, right in zip(words[:24], words[1:24])
+            if left.isalpha() and right.isalpha() and len(left) + len(right) >= 10
+        ))[:6]
+        return SeoDraft(
+            title=title,
+            description=excerpt[:5000],
+            tags=tags or ["short video"],
+            hashtags=["#Shorts"],
+            instagram_caption=excerpt[:2200],
+        ).model_dump() | {"draft_mode": "basic"}
 
     body = {
         "model": os.environ.get("CLIPCRAFT_SEO_MODEL", "gpt-5-mini"),
