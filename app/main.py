@@ -138,29 +138,28 @@ def probe(path: Path) -> dict:
 
         raise RuntimeError(f"Missing or empty media file: {path.name}")
 
-    output = command(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+    entries = ["-show_entries", "format=duration:stream=codec_type", "-of", "json", path]
 
-                      "-show_entries", "stream=codec_type", "-of", "json", path],
+    for limits, timeout in (
+        (["-probesize", "262144", "-analyzeduration", "250000"], 8),
+        ([], 30),
+    ):
+        try:
+            output = command(["ffprobe", "-v", "error", *limits, *entries],
+                             f"Inspect {path.name}", timeout)
+            data = json.loads(output)
+            streams = {stream.get("codec_type") for stream in data.get("streams", [])}
+            duration = float(data.get("format", {}).get("duration") or 0)
+        except (RuntimeError, ValueError, TypeError):
+            if not limits:
+                raise
+            continue
 
-                     f"Inspect {path.name}", 30)
+        if duration > 0 and "video" in streams and ("audio" in streams or not limits):
+            return {"duration": duration, "streams": streams}
 
-    data = json.loads(output)
+    raise RuntimeError(f"Invalid video (duration/stream): {path.name}")
 
-    streams = {s.get("codec_type") for s in data.get("streams", [])}
-
-    try:
-
-        duration = float(data.get("format", {}).get("duration", 0))
-
-    except (ValueError, TypeError):
-
-        duration = 0
-
-    if duration <= 0 or "video" not in streams:
-
-        raise RuntimeError(f"Invalid video (duration/stream): {path.name}")
-
-    return {"duration": duration, "streams": streams}
 
 
 _transcription_lock = Lock()
