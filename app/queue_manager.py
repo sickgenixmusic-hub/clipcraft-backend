@@ -207,11 +207,13 @@ class QueueManager:
 
         return state
 
-    def update_job_stage(self, job_id: str, stage: str) -> None:
+    def update_job_stage(self, job_id: str, stage: str, progress: int = 0) -> None:
         with self._lock:
             if job_id in self._active_jobs:
                 self._active_jobs[job_id]["stage"] = stage
                 self._active_jobs[job_id]["status"] = "running"
+                if progress > 0:
+                    self._active_jobs[job_id]["progress"] = progress
         try:
             with get_db() as db:
                 db.execute("UPDATE render_jobs SET stage = ?, status = 'running' WHERE job_id = ?", (stage, job_id))

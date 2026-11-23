@@ -1367,10 +1367,10 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
 
     started_at = time.perf_counter()
 
-    def report_stage(stage: str) -> None:
+    def report_stage(stage: str, progress: int = 0) -> None:
         elapsed = time.perf_counter() - started_at
-        log.info("Job %s: %s (+%.1fs)", job_id, stage, elapsed)
-        job_queue.update_job_stage(job_id, stage)
+        log.info("Job %s: %s (+%.1fs) [%d%%]", job_id, stage, elapsed, progress)
+        job_queue.update_job_stage(job_id, stage, progress)
 
     try:
         # Directory creation is part of the reserved job: refund on filesystem failure.
@@ -1379,19 +1379,20 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
 
         if uploaded_source is not None and uploaded_source != source:
             uploaded_source.replace(source)
+            report_stage("Uploaded source ready", 15)
         elif uploaded_source is None:
-            report_stage("Checking source video")
+            report_stage("Checking source video", 5)
             if not _use_prepared_source(user["sub"], request.url.strip(), source):
-                report_stage("Downloading YouTube source")
+                report_stage("Downloading YouTube source (1080p)", 8)
                 _download_youtube_with_retry(request.url.strip(), source)
 
-        report_stage("Source ready")
+        report_stage("Source ready", 20)
         source_info = probe(source)
         duration = source_info["duration"]
         if "audio" not in source_info["streams"]:
             raise HTTPException(422, "This video has no audio track. Upload a video with speech for AI captions.")
 
-        report_stage("Extracting audio")
+        report_stage("Extracting audio", 25)
         command(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", source,
                  "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", audio],
                 "Audio extraction", 180)
@@ -1399,16 +1400,16 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
         if not audio.is_file() or audio.stat().st_size < 1024:
             raise RuntimeError("Audio extraction produced an empty file")
 
-        report_stage("Waiting for AI transcription slot")
+        report_stage("Waiting for AI transcription slot", 30)
         if not _transcription_lock.acquire(blocking=True, timeout=600):
             raise RuntimeError("Timed out waiting for Whisper transcription lock")
         try:
-            report_stage("Loading Whisper")
+            report_stage("Loading Whisper model", 33)
             model = transcriber()
-            report_stage("Whisper ready; transcription started")
+            report_stage("Transcribing speech with AI", 38)
             language = None if request.caption_language == "auto" else request.caption_language
             transcript = model.transcribe(str(audio), language=language)
-            report_stage("Transcription complete")
+            report_stage("Transcription complete", 60)
         finally:
             _transcription_lock.release()
 
@@ -1452,10 +1453,13 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
             raise RuntimeError("No highlights fall within this video's duration")
 
 
-        report_stage("Highlights selected; rendering started")
+        report_stage("Highlights selected; rendering started", 68)
         generated = []
 
+        total_clips = len(valid)
         for index, h in enumerate(valid, 1):
+            clip_percent = 70 + int((index / max(1, total_clips)) * 25)
+            report_stage(f"Rendering vertical clip {index}/{total_clips}", clip_percent)
 
             start, end = h["start"], h["end"]
 
@@ -1578,7 +1582,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
         _finish_clips(job_id, len(generated), True)
-        report_stage("Ready for download")
+        report_stage("Ready for download", 100)
         return result
 
     except HTTPException:
