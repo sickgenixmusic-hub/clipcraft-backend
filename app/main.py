@@ -71,6 +71,10 @@ default_origins = [
     "http://localhost:5175",
     "http://127.0.0.1:3000",
     "http://localhost:3000",
+    "http://203.174.18.94",
+    "http://203.174.18.94:80",
+    "http://203.174.18.94:8001",
+    "http://203.174.18.94:5173",
     "https://clipcraft-ai-studio.pages.dev",
 ]
 
@@ -82,7 +86,7 @@ for origin in custom_origins:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins if "*" not in custom_origins else ["*"],
-    allow_origin_regex=os.environ.get("CORS_ORIGIN_REGEX", r"https://.*\.onrender\.com") if "*" not in custom_origins else None,
+    allow_origin_regex=os.environ.get("CORS_ORIGIN_REGEX", r"^https://.*\.pages\.dev$|^https://.*\.onrender\.com$") if "*" not in custom_origins else None,
     allow_credentials=False if "*" in custom_origins else True,
     allow_methods=["*"],
     allow_headers=["*"],
