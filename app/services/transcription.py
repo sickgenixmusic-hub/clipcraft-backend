@@ -38,7 +38,9 @@ class TranscriptionService:
         self.model = WhisperModel(
             model_size,
             device="cpu",
-            compute_type="int8"
+            compute_type="int8",
+            cpu_threads=4,
+            num_workers=2,
         )
 
         logger.info("Whisper model ready")
@@ -72,8 +74,10 @@ class TranscriptionService:
                     language=language_code,
                     initial_prompt=prompt,
                     task="transcribe",
-                    beam_size=5,
+                    beam_size=1,
+                    best_of=1,
                     vad_filter=True,
+                    vad_parameters=dict(min_silence_duration_ms=400),
                     word_timestamps=True,
                     condition_on_previous_text=False,
                 )

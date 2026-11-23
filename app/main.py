@@ -1229,7 +1229,7 @@ def _download_youtube(url: str, source: Path, *, speculative: bool = False) -> N
          "--js-runtimes", _youtube_runtime(),
          "--no-playlist", "--no-progress",
          *(["--max-filesize", "500M"] if speculative else []),
-         "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+         "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]/b",
          "--merge-output-format", "mp4",
          "-o", source, "--", url],
         "YouTube download", 900,
@@ -1463,20 +1463,6 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
 
             final = captioned_dir / f"clip_{index}_captioned.mp4"
 
-            command(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-ss", start,
-
-                     "-i", source, "-t", end - start, "-map", "0:v:0", "-map", "0:a?",
-
-                     "-c:v", "libx264", "-threads:v", "2", "-preset", "veryfast", "-crf", str(min(18, EXPORT_CRF[request.quality])),
-
-                     "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-                     "-movflags", "+faststart", raw],
-
-                    f"Cut clip {index}", 300)
-
-            probe(raw)
-
-
             caption = " ".join(str(h.get("text") or "Highlight").split())[:100]
 
             if framing == "fit":
@@ -1503,44 +1489,58 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
             filters.extend(["setsar=1", "format=yuv420p"])
 
             ass_file = job_dir / f"karaoke_{index}.ass"
-
             has_captions = make_karaoke_ass(
-
                 transcript,
-
                 start,
-
                 end,
-
                 ass_file,
-
                 caption_font=request.caption_font,
-
                 caption_style=request.caption_style,
-
                 caption_color=request.caption_color,
-
                 caption_animation=request.caption_animation,
-
             )
-
             if has_captions:
-
                 filters.append(f"ass=filename='{ffmpeg_filter_path(ass_file)}'")
 
-            audio_options = ["-c:a", "copy"]
+            audio_options = ["-c:a", "aac", "-b:a", "128k"]
             if request.cinematic:
                 audio_options = ["-af", "acompressor=threshold=0.125:ratio=2:makeup=1.25,alimiter=limit=0.95:level=0", "-c:a", "aac", "-b:a", "192k"]
-            command(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-filter_threads", "2", "-i", raw,
 
-                     "-vf", ",".join(filters), "-c:v", "libx264", "-threads:v", "2", "-preset", "veryfast",
-
-                     "-crf", str(EXPORT_CRF[request.quality]), "-pix_fmt", "yuv420p", *audio_options,
-                     "-movflags", "+faststart", final],
-
-                    f"Caption clip {index}", 300)
+            # Single-pass high-speed encode directly from source with full CPU multi-threading
+            clip_duration = end - start
+            command([
+                "ffmpeg", "-hide_banner", "-nostdin", "-y",
+                "-ss", str(start),
+                "-i", source,
+                "-t", str(clip_duration),
+                "-map", "0:v:0", "-map", "0:a?",
+                "-vf", ",".join(filters),
+                "-c:v", "libx264",
+                "-threads", "0",
+                "-preset", "veryfast",
+                "-crf", str(EXPORT_CRF.get(request.quality, 20)),
+                "-pix_fmt", "yuv420p",
+                *audio_options,
+                "-movflags", "+faststart",
+                final
+            ], f"Render clip {index}", 300)
 
             probe(final)
+
+            # Fast stream copy for uncaptioned clip (<0.3s)
+            try:
+                command([
+                    "ffmpeg", "-hide_banner", "-nostdin", "-y",
+                    "-ss", str(start),
+                    "-i", source,
+                    "-t", str(clip_duration),
+                    "-map", "0:v:0", "-map", "0:a?",
+                    "-c", "copy",
+                    "-movflags", "+faststart",
+                    raw
+                ], f"Save raw clip {index}", 30)
+            except Exception:
+                pass
             report_stage(f"Clip {index} rendered")
 
             generated.append({
