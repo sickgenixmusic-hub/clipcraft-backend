@@ -23,7 +23,8 @@ import sys
 
 import uuid
 import time
-from threading import Lock
+from threading import BoundedSemaphore, Lock, Timer
+from concurrent.futures import ThreadPoolExecutor
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -58,17 +59,34 @@ JOBS.mkdir(parents=True, exist_ok=True)
 log = logging.getLogger("creator_studio")
 
 app = FastAPI(title="Atronix Clipping API", version="2.1")
-app.add_middleware(
-    CORSMiddleware,
-   allow_origins=[
+
+# Configure CORS origins
+cors_origins_raw = os.environ.get("CORS_ORIGINS") or os.environ.get("FRONTEND_URL") or ""
+custom_origins = [o.strip() for o in cors_origins_raw.split(",") if o.strip()]
+
+default_origins = [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
     "http://127.0.0.1:5175",
     "http://localhost:5175",
+    "http://127.0.0.1:3000",
+    "http://localhost:3000",
     "https://clipcraft-ai-studio.pages.dev",
-],
+]
 
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"],
+allowed_origins = list(default_origins)
+for origin in custom_origins:
+    if origin not in allowed_origins:
+        allowed_origins.append(origin)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins if "*" not in custom_origins else ["*"],
+    allow_origin_regex=os.environ.get("CORS_ORIGIN_REGEX", r"https://.*\.onrender\.com") if "*" not in custom_origins else None,
+    allow_credentials=False if "*" in custom_origins else True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["*"],
 )
 
 _transcriber = None
@@ -88,6 +106,10 @@ CLIP_TEMPLATES = {
 }
 
 
+class YoutubeSource(BaseModel):
+    url: str = Field(min_length=8, max_length=2048)
+
+
 class VideoRequest(BaseModel):
     template: ClipTemplate | None = None
     framing: Literal["fit", "crop"] | None = None
@@ -96,7 +118,7 @@ class VideoRequest(BaseModel):
 
     url: str = Field(min_length=8, max_length=2048)
 
-    max_clips: int = Field(default=5, ge=1, le=10)
+    max_clips: int = Field(default=5, ge=1, le=5)
 
 
     caption_font: str = "Montserrat"
@@ -109,7 +131,19 @@ class VideoRequest(BaseModel):
 
     caption_animation: str = "pop"
 
+# Each export encoder uses two video threads. Queue additional encodes in this worker.
+_video_encode_slots = BoundedSemaphore(2)
+
+
 def command(args: list, step: str, timeout: int = 600) -> str:
+    executable = Path(str(args[0])).stem.lower()
+    if executable == "ffmpeg" and "libx264" in args:
+        with _video_encode_slots:
+            return _run_command(args, step, timeout)
+    return _run_command(args, step, timeout)
+
+
+def _run_command(args: list, step: str, timeout: int) -> str:
 
     try:
 
@@ -271,8 +305,20 @@ def make_karaoke_ass(
             words.append((a, b, word))
 
     words.sort(key=lambda w: w[0])
+    segments = []
     if not words:
-        return False
+        for segment in transcript.get("segments", []):
+            try:
+                start = max(float(segment["start"]), clip_start) - clip_start
+                end = min(float(segment["end"]), clip_end) - clip_start
+                text = " ".join(segment["text"].split())
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if text and end - start >= 0.01:
+                segments.append((start, end, text))
+        if not segments:
+            return False
+        segments.sort()
 
     allowed_styles = {
         "Karaoke",
@@ -363,7 +409,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     
 
-    events = []
+    events = [
+        f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Karaoke,,0,0,0,,{animation}{ass_escape(text)}"
+        for start, end, text in segments
+    ]
     for group in groups:
         group_start = group[0][0]
         group_end = max(w[1] for w in group)
@@ -629,9 +678,11 @@ def google_login(body: GoogleLoginRequest, response: Response):
                 INSERT INTO managed_identities (email, user_id) VALUES (?, ?)
                 ON CONFLICT(email) DO UPDATE SET user_id=excluded.user_id
             """, (email, user["sub"]))
+    cookie_secure = os.environ.get("CLIPCRAFT_COOKIE_SECURE", "1" if os.environ.get("RENDER") else "0") == "1"
+    cookie_samesite = os.environ.get("CLIPCRAFT_COOKIE_SAMESITE", "none" if os.environ.get("RENDER") else "lax")
     response.set_cookie(SESSION_COOKIE, _encode_session(user), max_age=24 * 3600,
-                        httponly=True, secure=os.environ.get("CLIPCRAFT_COOKIE_SECURE", "0") == "1",
-                        samesite="lax", path="/")
+                        httponly=True, secure=cookie_secure,
+                        samesite=cookie_samesite, path="/")
     return {"user": {k: user[k] for k in ("email", "name", "picture")}}
 
 
@@ -642,15 +693,20 @@ def auth_me(user: dict = Depends(current_user)):
 
 @app.post("/api/auth/logout")
 def auth_logout(response: Response):
-    response.delete_cookie(SESSION_COOKIE, path="/", samesite="lax")
+    cookie_secure = os.environ.get("CLIPCRAFT_COOKIE_SECURE", "1" if os.environ.get("RENDER") else "0") == "1"
+    cookie_samesite = os.environ.get("CLIPCRAFT_COOKIE_SAMESITE", "none" if os.environ.get("RENDER") else "lax")
+    response.delete_cookie(SESSION_COOKIE, path="/", samesite=cookie_samesite, secure=cookie_secure)
     return {"status": "signed_out"}
 
 
 @app.get("/")
-
 def root():
-
     return {"status": "running", "app": "AI Creator Studio", "version": "2.1"}
+
+
+@app.get("/healthz")
+def healthz():
+    return {"status": "healthy"}
 
 
 
@@ -919,11 +975,12 @@ def source_preview(job_id: str, clip_number: int, user: dict = Depends(current_u
 @app.post("/api/process-upload")
 def process_upload(
     file: UploadFile = File(...),
-    max_clips: int = Form(5, ge=1, le=10),
+    max_clips: int = Form(5, ge=1, le=5),
     caption_font: str = Form("Montserrat"),
     caption_style: str = Form("Karaoke"),
     caption_color: str = Form("#FACC15"),
     caption_animation: str = Form("pop"),
+    caption_language: str = Form("auto"),
     quality: ExportQuality = Form("standard"),
     template: ClipTemplate | None = Form(None),
     framing: Literal["fit", "crop"] | None = Form(None),
@@ -940,6 +997,7 @@ def process_upload(
         caption_style=caption_style,
         caption_color=caption_color,
         caption_animation=caption_animation,
+        caption_language=caption_language,
         quality=quality,
         template=template,
         framing=framing,
@@ -969,6 +1027,82 @@ def _youtube_runtime():
         if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
             return f"deno:{candidate}"
     return "deno"
+
+
+def _download_youtube(url: str, source: Path, *, speculative: bool = False) -> None:
+    command(
+        [sys.executable, "-m", "yt_dlp",
+         "--js-runtimes", _youtube_runtime(),
+         "--no-playlist", "--no-progress",
+         *(["--max-filesize", "500M"] if speculative else []),
+         "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+         "--merge-output-format", "mp4",
+         "-o", source, "--", url],
+        "YouTube download", 900,
+    )
+    if not source.is_file():
+        raise RuntimeError("YouTube download failed: no source file was produced")
+
+
+_preparation_lock = Lock()
+_preparation_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="youtube-source")
+_prepared_sources = {}
+
+
+def _expire_preparation(user_id, entry):
+    with _preparation_lock:
+        if _prepared_sources.get(user_id) is not entry:
+            return
+        del _prepared_sources[user_id]
+    entry[1].cleanup()
+
+
+@app.post("/api/prepare-video", status_code=202)
+def prepare_video(request: YoutubeSource, user: dict = Depends(current_user), start: bool = True):
+    url = request.url.strip()
+    if not valid_youtube_url(url):
+        raise HTTPException(400, "Use a valid HTTPS YouTube URL")
+    user_id = user["sub"]
+    with _preparation_lock:
+        entry = _prepared_sources.get(user_id)
+        if entry and entry[0] == url:
+            future = entry[2]
+            if not future.done():
+                return {"status": "preparing"}
+            return {"status": "ready" if future.exception() is None else "unavailable"}
+        if not start or entry or len(_prepared_sources) >= 2:
+            return {"status": "unavailable"}
+        directory = TemporaryDirectory(prefix="clipraag-source-", dir=DOWNLOADS)
+        future = _preparation_pool.submit(_download_youtube, url, Path(directory.name) / "source_video.mp4", speculative=True)
+        entry = (url, directory, future)
+        _prepared_sources[user_id] = entry
+
+    def schedule_cleanup(_):
+        timer = Timer(120, _expire_preparation, (user_id, entry))
+        timer.daemon = True
+        timer.start()
+
+    future.add_done_callback(schedule_cleanup)
+    return {"status": "preparing"}
+
+
+def _use_prepared_source(user_id: str, url: str, destination: Path) -> bool:
+    with _preparation_lock:
+        entry = _prepared_sources.get(user_id)
+        if not entry or entry[0] != url:
+            return False
+    try:
+        entry[2].result()
+    except Exception:
+        _expire_preparation(user_id, entry)
+        return False
+    with _preparation_lock:
+        if _prepared_sources.get(user_id) is not entry:
+            return False
+        (Path(entry[1].name) / "source_video.mp4").replace(destination)
+        del _prepared_sources[user_id]
+    entry[1].cleanup()
+    return True
 
 
 def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | None = None):
@@ -1013,16 +1147,8 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
 
         if uploaded_source is not None:
             uploaded_source.replace(source)
-        else:
-            command(
-                [sys.executable, "-m", "yt_dlp",
-                 "--js-runtimes", _youtube_runtime(),
-                 "--no-playlist", "--no-progress",
-                 "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
-                 "--merge-output-format", "mp4",
-                 "-o", source, request.url],
-                "YouTube download", 900
-            )
+        elif not _use_prepared_source(user["sub"], request.url.strip(), source):
+            _download_youtube(request.url.strip(), source)
 
         report_stage("Source ready")
         source_info = probe(source)
@@ -1049,7 +1175,8 @@ def _process_video(request: VideoRequest, user: dict, uploaded_source: Path | No
             report_stage("Loading Whisper")
             model = transcriber()
             report_stage("Whisper ready; transcription started")
-            transcript = model.transcribe(str(audio), language=None)
+            language = None if request.caption_language == "auto" else request.caption_language
+            transcript = model.transcribe(str(audio), language=language)
             report_stage("Transcription complete")
         finally:
             _transcription_lock.release()
@@ -1521,3 +1648,6 @@ def magic_edit_clip(job_id: str, clip_number: int, user: dict = Depends(current_
         "download_url": f"/api/jobs/{job_id}/edited/{target.name}",
         "effects": ["gentle pan", "subtle zoom", "color enhancement", "audio leveling"],
     }
+
+from app.billing import install_billing
+install_billing(app, current_user, _plan_connection)

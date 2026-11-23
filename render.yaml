@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: ai-clipper-backend
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: PORT
+        value: 10000
+      - key: CORS_ORIGIN_REGEX
+        value: https://.*\.onrender\.com
+      - key: CLIPCRAFT_SESSION_SECRET
+        generateValue: true
+      - key: CLIPCRAFT_COOKIE_SECURE
+        value: "1"
+      - key: CLIPCRAFT_COOKIE_SAMESITE
+        value: "none"
