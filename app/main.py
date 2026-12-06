@@ -4956,7 +4956,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                     sub_start,
                     sub_end,
                     ass_file,
-                    caption_font="Inter",
+                    caption_font="DejaVu Sans",
                     caption_style="Minimal Style",
                     caption_color="#FFFFFF",
                     caption_animation="fade_in",
