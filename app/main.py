@@ -53,7 +53,13 @@ from app.workers.highlight_detector import (
     _snap_to_segment_bounds,
     detect_highlights,
 )
-from app.auto_edit import auto_frame, detect_clip_face_center, detect_webcam_box
+from app.auto_edit import (
+    auto_frame,
+    build_smart_face_crop_expr,
+    detect_clip_face_center,
+    detect_face_timeline,
+    detect_webcam_box,
+)
 from app.social_publisher import SocialPublisher
 from app.autopilot import AutopilotEngine
 
@@ -270,7 +276,7 @@ class VideoRequest(BaseModel):
     caption_size: Literal["small", "medium", "large", "xlarge"] = "medium"
     caption_uppercase: bool = True
     caption_offset_sec: float = Field(default=0.0, ge=-1.5, le=1.5)
-    viral_template: Literal["none", "pro_cinema", "glass_tweet"] = "none"
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook"] = "none"
     ultra_quality: bool = False
     auto_silence_cut: bool = False
     voice_boost: bool = False
@@ -598,6 +604,9 @@ def make_karaoke_ass(
     caption_scale: float | None = None,
     caption_offset_sec: float = 0.0,
     caption_pill: bool = False,
+    watermark_top_center: bool = False,
+    max_words_per_group: int = 3,
+    custom_margin_v: int | None = None,
 ) -> bool:
     """Build timed ASS captions with enlarged fonts, solid drop shadows, and progressive word-synced typing."""
     shift = max(-1.5, min(1.5, float(caption_offset_sec or 0.0)))
@@ -722,7 +731,7 @@ def make_karaoke_ass(
             margin_v = 0
     else:  # default bottom
         alignment = 2
-        margin_v = 230
+        margin_v = int(custom_margin_v) if custom_margin_v is not None else 230
 
     if split_layout:
         hook_margin_v = max(24, round(play_h * (1.0 - sr + 0.014)))
@@ -736,6 +745,11 @@ def make_karaoke_ass(
             "1,0,0,0,100,100,0,0,3,10,0,8,35,35,55,1"
         )
 
+    wm_style = (
+        f"Style: Watermark,{font},32,&H00FFFFFF,&H00FFFFFF,&H00000000,&HB0000000,-1,0,0,0,100,100,1.2,0,1,4.5,2,8,24,24,42,1"
+        if watermark_top_center
+        else f"Style: Watermark,{font},26,&H40FFFFFF,&H00FFFFFF,&H00000000,&H85000000,-1,0,0,0,100,100,0,0,1,2.5,1,9,24,24,28,1"
+    )
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {play_w}
@@ -745,9 +759,9 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Karaoke,{font},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&HB0000000,-1,0,0,0,100,100,1.5,0,1,8.5,4,{alignment},36,36,{margin_v},1
+Style: Karaoke,{font},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&HB0000000,-1,0,0,0,100,100,1.5,0,1,9.0,4,{alignment},36,36,{margin_v},1
 {hook_style_line}
-Style: Watermark,{font},26,&H40FFFFFF,&H00FFFFFF,&H00000000,&H85000000,-1,0,0,0,100,100,0,0,1,2.5,1,9,24,24,28,1
+{wm_style}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -771,11 +785,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         animation = animation_tags["bounce"]
     groups = []
     current = []
+    word_cap = max(1, min(5, int(max_words_per_group or 3)))
+    char_cap = 14 if word_cap <= 2 else 19
     for word in words:
         if current and (
-            len(current) >= 3
+            len(current) >= word_cap
             or word[0] - current[-1][1] > 0.38
-            or sum(len(x[2]) for x in current) + len(word[2]) > 19
+            or sum(len(x[2]) for x in current) + len(word[2]) > char_cap
         ):
             groups.append(current)
             current = []
@@ -833,7 +849,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         clean_title = ass_escape((hook_title.strip().upper() if (split_layout or caption_uppercase) else hook_title.strip())[:65])
         events.insert(0, f"Dialogue: 1,0:00:00.00,{ass_time(clip_end - clip_start)},HookTitle,,0,0,0,,{clean_title}")
     if watermark_text and watermark_text.strip():
-        clean_wm = ass_escape(watermark_text.strip()[:42])
+        raw_wm = watermark_text.strip()[:42]
+        clean_wm = ass_escape(raw_wm.upper() if watermark_top_center else raw_wm)
         events.insert(0, f"Dialogue: 2,0:00:00.00,{ass_time(clip_end - clip_start)},Watermark,,0,0,0,,{clean_wm}")
     path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
     return True
@@ -915,20 +932,25 @@ def _autopilot_enqueue_job(cfg: dict) -> str:
     """Enqueue an automated background render job under the owner identity."""
     job_id = uuid.uuid4().hex
     owner_user = {"sub": "admin_key", "email": _owner_email(), "name": "Autopilot", "role": "owner"}
+    tpl = cfg.get("viral_template") if cfg.get("viral_template") in ("none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook") else "clipx_hd"
+    is_clean_viral = tpl in ("clipx_hd", "viral_hook")
     req = VideoRequest(
         url=str(cfg.get("url") or "").strip(),
+        framing="smart",
+        quality="high",
         max_clips=max(1, min(5, int(cfg.get("max_clips") or 2))),
         target_clip_seconds=max(15, min(60, int(cfg.get("target_clip_seconds") or 35))),
-        viral_template=cfg.get("viral_template") if cfg.get("viral_template") in ("none", "pro_cinema", "glass_tweet") else "pro_cinema",
+        viral_template=tpl,
         ultra_quality=bool(cfg.get("ultra_quality", True)),
         auto_silence_cut=bool(cfg.get("auto_silence_cut", True)),
         voice_boost=bool(cfg.get("voice_boost", True)),
         caption_size=cfg.get("caption_size") if cfg.get("caption_size") in ("small", "medium", "large", "xlarge") else "large",
         watermark_text=str(cfg.get("watermark_text") or "@clipraag_ai")[:48],
-        progress_bar=True,
-        caption_pill=True,
+        show_hook_title=(tpl == "viral_hook"),
+        progress_bar=not is_clean_viral,
+        caption_pill=False if is_clean_viral else True,
         rhythm_zoom=True,
-        mood_auto=True,
+        mood_auto=False if is_clean_viral else True,
     )
     source_type = "twitch" if valid_twitch_url(req.url) else "youtube"
     _dispatch_queued_job(req, owner_user, None, job_id, source_type, req.url)
@@ -2097,7 +2119,7 @@ class AutopilotSettingsUpdate(BaseModel):
 class AutopilotChannelCreate(BaseModel):
     channel_input: str = Field(min_length=2, max_length=240)
     channel_name: str = Field(default="", max_length=80)
-    viral_template: Literal["none", "pro_cinema", "glass_tweet"] = "pro_cinema"
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook"] = "clipx_hd"
     ultra_quality: bool = True
     auto_silence_cut: bool = True
     voice_boost: bool = True
@@ -2443,7 +2465,7 @@ def process_upload(
     split_ratio: float = Form(0.50),
     processing_mode: str = Form("auto"),
     cinematic: bool = Form(False),
-    viral_template: Literal["none", "pro_cinema", "glass_tweet"] = Form("none"),
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook"] = Form("none"),
     ultra_quality: bool = Form(False),
     auto_silence_cut: bool = Form(False),
     voice_boost: bool = Form(False),
@@ -4866,22 +4888,35 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
             if request.show_hook_title and not effective_hook_title and hook_text:
                 effective_hook_title = hook_text[:65]
 
-            mood_cfg = _resolve_mood_profile(yt_title or hook_text, caption) if request.mood_auto else None
-            eff_caption_font = mood_cfg["caption_font"] if mood_cfg else request.caption_font
-            eff_caption_style = mood_cfg["caption_style"] if mood_cfg else request.caption_style
-            eff_caption_color = mood_cfg["caption_color"] if mood_cfg else request.caption_color
-            eff_caption_anim = mood_cfg["caption_animation"] if mood_cfg else request.caption_animation
-            eff_caption_italic = mood_cfg["caption_italic"] if mood_cfg else None
-            eff_rhythm_zoom = mood_cfg["rhythm_zoom"] if mood_cfg else request.rhythm_zoom
+            is_clipx = request.viral_template == "clipx_hd"
+            is_viral_hook = request.viral_template == "viral_hook"
+            mood_cfg = _resolve_mood_profile(yt_title or hook_text, caption) if (request.mood_auto and not is_clipx and not is_viral_hook) else None
+            eff_caption_font = "Arial Black" if is_clipx else (mood_cfg["caption_font"] if mood_cfg else request.caption_font)
+            eff_caption_style = "Viral Shorts" if is_clipx else (mood_cfg["caption_style"] if mood_cfg else request.caption_style)
+            eff_caption_color = "#22C55E" if is_clipx else (mood_cfg["caption_color"] if mood_cfg else request.caption_color)
+            eff_caption_anim = "pop" if is_clipx else (mood_cfg["caption_animation"] if mood_cfg else request.caption_animation)
+            eff_caption_italic = True if is_clipx else (mood_cfg["caption_italic"] if mood_cfg else None)
+            eff_rhythm_zoom = True if is_clipx else (mood_cfg["rhythm_zoom"] if mood_cfg else request.rhythm_zoom)
             eff_bar_color = mood_cfg["bar_color"] if mood_cfg else None
             eff_accent_rgb = mood_cfg["accent_rgb"] if mood_cfg else (250, 204, 21)
-            eff_grade_vf = mood_cfg["vf"] if mood_cfg else (_ULTRA_SILK_VF if request.ultra_quality else "")
-            eff_framing = "fit" if (mood_cfg and mood_cfg["prefer_blur_fit"] and framing != "split") else framing
-            eff_blur_fit = eff_framing == "fit" and (bool(mood_cfg) or request.viral_template != "none")
-            eff_voice_boost = request.voice_boost if request.mood_auto else (request.voice_boost or request.ultra_quality)
+            eff_grade_vf = _HD_CLIPX_VF if (is_clipx or is_viral_hook) else (mood_cfg["vf"] if mood_cfg else (_ULTRA_SILK_VF if request.ultra_quality else ""))
+            eff_framing = (
+                "fit"
+                if (framing != "split" and (is_clipx or is_viral_hook or (mood_cfg and mood_cfg["prefer_blur_fit"])))
+                else framing
+            )
+            eff_blur_fit = eff_framing == "fit" and not is_viral_hook and (bool(mood_cfg) or request.viral_template != "none")
+            eff_voice_boost = True if (is_clipx or is_viral_hook) else (request.voice_boost if request.mood_auto else (request.voice_boost or request.ultra_quality))
+            eff_fg_ratio = 0.84 if is_clipx else 0.72
+            eff_scale_flags = "lanczos+accurate_rnd+full_chroma_int" if (is_clipx or is_viral_hook or request.ultra_quality) else "bicubic"
+            eff_show_progress = False if (is_clipx or is_viral_hook) else bool(request.progress_bar or request.viral_template != "none")
+            eff_caption_pill = False if (is_clipx or is_viral_hook) else request.caption_pill
+            eff_wm_top_center = is_clipx
+            eff_max_words = 2 if is_clipx else 3
+            eff_margin_v = 175 if is_clipx else (245 if is_viral_hook else None)
 
             tpl_png_path = None
-            if request.viral_template in ("pro_cinema", "glass_tweet"):
+            if request.viral_template in ("pro_cinema", "glass_tweet", "viral_hook"):
                 clean_src_hdr = re.sub(r"\s*[-|]\s*(?:Atronix|Choursh).*$", "", (yt_title or "").strip(), flags=re.I)
                 overlay_hook = (
                     (f"{clean_src_hdr[:42].strip()} • Part {index}" if is_music_track and clean_src_hdr else (effective_hook_title or hook_text))
@@ -4894,7 +4929,26 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                     accent_rgb=eff_accent_rgb,
                 )
 
-            # TURBO MODE: Fast HD encode (1080x1920 Full HD or 720p compact) WITH captions & 9:16 framing
+            custom_box = _sanitize_reaction_box(request.reaction_box) if eff_framing == "split" else None
+            cam_box = None
+            cx, cy, has_face = 0.5, 0.5, False
+            cx_expr: str | None = None
+            if eff_framing == "split" and custom_box is None and request.reaction_position in ("auto", "custom"):
+                cam_box, cx, cy, has_face = _detect_split_cam_shared(render_source, seek_start, seek_start + clip_duration)
+            elif eff_framing in ("crop", "smart") or (eff_blur_fit and is_clipx):
+                try:
+                    face_tl, cx, cy, has_face = detect_face_timeline(
+                        str(render_source), seek_start, seek_start + clip_duration, interval_sec=1.6,
+                    )
+                    if has_face and face_tl:
+                        cx_expr = build_smart_face_crop_expr(face_tl, fallback_cx=cx)
+                except Exception:
+                    cx, cy, has_face, cx_expr = 0.5, 0.5, False, None
+            h["face_detected"] = has_face
+            h["face_cx"] = cx
+            h["face_cy"] = cy
+
+            # TURBO MODE: Fast HD encode (1080x1920 Full HD or 720p compact) WITH captions, smart face track & 9:16 framing
             if is_turbo:
                 has_captions = make_karaoke_ass(
                     clip_transcript,
@@ -4905,33 +4959,31 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                     caption_style=eff_caption_style,
                     caption_color=eff_caption_color,
                     caption_animation=eff_caption_anim,
-                    hook_title=effective_hook_title if (not tpl_png_path and (request.show_hook_title or h.get("custom_hook"))) else None,
+                    hook_title=effective_hook_title if (not tpl_png_path and not is_clipx and (request.show_hook_title or h.get("custom_hook"))) else None,
                     caption_position=request.caption_position,
-                    watermark_text="" if tpl_png_path else request.watermark_text,
+                    watermark_text="" if tpl_png_path else (request.watermark_text or ("@clipraag_ai" if is_clipx else "")),
                     caption_size=request.caption_size,
-                    caption_uppercase=request.caption_uppercase,
+                    caption_uppercase=True if is_clipx else request.caption_uppercase,
                     split_layout=(eff_framing == "split"),
                     caption_italic=eff_caption_italic,
                     split_ratio=request.split_ratio,
                     caption_y_pct=request.caption_y_pct,
                     caption_scale=request.caption_scale,
                     caption_offset_sec=request.caption_offset_sec,
-                    caption_pill=request.caption_pill,
+                    caption_pill=eff_caption_pill,
+                    watermark_top_center=eff_wm_top_center,
+                    max_words_per_group=eff_max_words,
+                    custom_margin_v=eff_margin_v,
                 )
                 turbo_post_parts: list[str] = []
                 if has_captions:
                     turbo_post_parts.append(f"ass=filename='{ffmpeg_filter_path(ass_file)}'")
-                if request.progress_bar or request.viral_template != "none":
+                if eff_show_progress:
                     turbo_post_parts.append(_progress_bar_filter(render_w, render_h, clip_duration, request.viral_template, request.ultra_quality, bar_color=eff_bar_color).lstrip(","))
                 turbo_post_vf = ",".join(turbo_post_parts)
 
                 if eff_framing == "split":
-                    custom_box = _sanitize_reaction_box(request.reaction_box)
                     custom_game_box = _sanitize_reaction_box(request.game_box)
-                    cam_box = None
-                    cx, cy, has_face = 0.5, 0.5, False
-                    if custom_box is None and request.reaction_position in ("auto", "custom"):
-                        cam_box, cx, cy, has_face = _detect_split_cam_shared(render_source, seek_start, seek_start + clip_duration)
                     turbo_graph = _build_split_reaction_graph(
                         render_w, render_h, request.reaction_position, cx, cy, has_face,
                         cam_box=cam_box,
@@ -4947,15 +4999,25 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                     post_list = ["fps=30"]
                     if eff_grade_vf:
                         post_list.append(eff_grade_vf)
+                    if eff_rhythm_zoom and is_clipx:
+                        post_list.append(_rhythm_zoom_filter(render_w, render_h, use_lanczos=True).lstrip(","))
                     if mood_cfg and mood_cfg.get("fade"):
                         post_list.extend(["fade=t=in:st=0:d=0.35", f"fade=t=out:st={max(0.5, clip_duration - 0.35):.3f}:d=0.35"])
                     post_list.extend(["setsar=1", "format=yuv420p"])
-                    turbo_graph = _blurred_fit_filter_fc("0:v:0", render_w, render_h, post_vf=",".join(post_list), out_label="base")
+                    turbo_graph = _blurred_fit_filter_fc(
+                        "0:v:0", render_w, render_h,
+                        post_vf=",".join(post_list),
+                        out_label="base",
+                        fg_ratio=eff_fg_ratio,
+                        scale_flags=eff_scale_flags,
+                        cx_expr=cx_expr,
+                    )
                     turbo_fc = True
                 else:
+                    turbo_crop_x = f"min(max(0,iw*({cx_expr})-ow/2),iw-ow)" if cx_expr else (f"min(max(0,iw*{cx:.4f}-ow/2),iw-ow)" if has_face else "(iw-ow)/2")
                     turbo_filters = (
                         [
-                            f"scale={render_w}:{render_h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear",
+                            f"scale={render_w}:{render_h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags={eff_scale_flags}",
                             f"pad={render_w}:{render_h}:(ow-iw)/2:(oh-ih)/2",
                         ]
                         if eff_framing == "fit"
@@ -4963,23 +5025,23 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                             (
                                 "crop=w='if(gt(iw/ih,9/16),trunc(ih*9/16/2)*2,iw)':"
                                 "h='if(gt(iw/ih,9/16),trunc(ih/2)*2,trunc(iw*16/9/2)*2)':"
-                                "x='(iw-ow)/2':y='(ih-oh)/2'"
+                                f"x='{turbo_crop_x}':y='(ih-oh)/2'"
                             ),
-                            f"scale={render_w}:{render_h}:flags=bilinear",
+                            f"scale={render_w}:{render_h}:flags={eff_scale_flags}",
                         ]
                     )
                     turbo_filters.insert(0, "fps=30")
                     if eff_grade_vf:
                         turbo_filters.append(eff_grade_vf)
                     if eff_rhythm_zoom:
-                        turbo_filters.append(_rhythm_zoom_filter(render_w, render_h).lstrip(","))
+                        turbo_filters.append(_rhythm_zoom_filter(render_w, render_h, use_lanczos=(is_clipx or request.ultra_quality)).lstrip(","))
                     turbo_filters.extend(["setsar=1", "format=yuv420p"])
                     turbo_graph = ",".join(turbo_filters)
                     turbo_fc = False
 
                 fast_encoder = get_fast_video_encoder(
                     threads=threads_per_job,
-                    quality="high" if request.ultra_quality else request.quality,
+                    quality="high" if (request.ultra_quality or is_clipx or is_viral_hook) else request.quality,
                 )
                 turbo_audio = (
                     ["-af", _VOICE_BOOST_AF, "-c:a", "aac", "-b:a", "192k"]
@@ -4998,7 +5060,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                     is_filter_complex=turbo_fc,
                     template_png=tpl_png_path,
                     post_overlay_vf=turbo_post_vf,
-                ), f"Turbo clip {index}", 150)
+                ), f"Turbo clip {index}", 180)
                 probe(final)
                 _link_slice_to_raw(slice_file, raw)
 
@@ -5018,22 +5080,6 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                     "seo": metadata(caption, index),
                 }
 
-            custom_box = _sanitize_reaction_box(request.reaction_box) if eff_framing == "split" else None
-            cam_box = None
-            cx, cy, has_face = 0.5, 0.5, False
-            if eff_framing == "split" and custom_box is None and request.reaction_position in ("auto", "custom"):
-                cam_box, cx, cy, has_face = _detect_split_cam_shared(render_source, seek_start, seek_start + clip_duration)
-            elif eff_framing in ("crop", "smart"):
-                try:
-                    cx, cy, has_face = detect_clip_face_center(
-                        str(render_source), seek_start, seek_start + clip_duration, samples=2,
-                    )
-                except Exception:
-                    cx, cy, has_face = 0.5, 0.5, False
-            h["face_detected"] = has_face
-            h["face_cx"] = cx
-            h["face_cy"] = cy
-
             has_captions = make_karaoke_ass(
                 clip_transcript,
                 sub_start,
@@ -5043,24 +5089,27 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                 caption_style=eff_caption_style,
                 caption_color=eff_caption_color,
                 caption_animation=eff_caption_anim,
-                hook_title=effective_hook_title if (not tpl_png_path and (request.show_hook_title or h.get("custom_hook"))) else None,
+                hook_title=effective_hook_title if (not tpl_png_path and not is_clipx and (request.show_hook_title or h.get("custom_hook"))) else None,
                 caption_position=request.caption_position,
-                watermark_text="" if tpl_png_path else request.watermark_text,
+                watermark_text="" if tpl_png_path else (request.watermark_text or ("@clipraag_ai" if is_clipx else "")),
                 caption_size=request.caption_size,
-                caption_uppercase=request.caption_uppercase,
+                caption_uppercase=True if is_clipx else request.caption_uppercase,
                 split_layout=(eff_framing == "split"),
                 caption_italic=eff_caption_italic,
                 split_ratio=request.split_ratio,
                 caption_y_pct=request.caption_y_pct,
                 caption_scale=request.caption_scale,
                 caption_offset_sec=request.caption_offset_sec,
-                caption_pill=request.caption_pill,
+                caption_pill=eff_caption_pill,
+                watermark_top_center=eff_wm_top_center,
+                max_words_per_group=eff_max_words,
+                custom_margin_v=eff_margin_v,
             )
 
             std_post_parts: list[str] = []
             if has_captions:
                 std_post_parts.append(f"ass=filename='{ffmpeg_filter_path(ass_file)}'")
-            if request.progress_bar or request.viral_template != "none":
+            if eff_show_progress:
                 std_post_parts.append(_progress_bar_filter(render_w, render_h, clip_duration, request.viral_template, request.ultra_quality, bar_color=eff_bar_color).lstrip(","))
             std_post_vf = ",".join(std_post_parts)
 
@@ -5090,30 +5139,39 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                 post_list = ["fps=30"] if request.quality != "high" else []
                 if eff_grade_vf:
                     post_list.append(eff_grade_vf)
+                if eff_rhythm_zoom and is_clipx:
+                    post_list.append(_rhythm_zoom_filter(render_w, render_h, use_lanczos=True).lstrip(","))
                 if request.cinematic or (mood_cfg and mood_cfg.get("fade")):
                     post_list.extend([
                         "fade=t=in:st=0:d=0.35",
                         f"fade=t=out:st={max(0.5, clip_duration - 0.35):.3f}:d=0.35",
                     ])
                 post_list.extend(["setsar=1", "format=yuv420p"])
-                render_graph = _blurred_fit_filter_fc("0:v:0", render_w, render_h, post_vf=",".join(post_list), out_label="base")
+                render_graph = _blurred_fit_filter_fc(
+                    "0:v:0", render_w, render_h,
+                    post_vf=",".join(post_list),
+                    out_label="base",
+                    fg_ratio=eff_fg_ratio,
+                    scale_flags=eff_scale_flags,
+                    cx_expr=cx_expr,
+                )
                 use_fc = True
             else:
                 if eff_framing == "fit":
                     filters = [
-                        f"scale={render_w}:{render_h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic",
+                        f"scale={render_w}:{render_h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags={eff_scale_flags}",
                         f"pad={render_w}:{render_h}:(ow-iw)/2:(oh-ih)/2",
                     ]
                 else:
-                    # Crop BEFORE scaling so FFmpeg scales 3x fewer pixels on 16:9 sources
-                    cx_val = cx if has_face else 0.5
+                    # Smart face-tracking crop BEFORE scaling so FFmpeg scales 3x fewer pixels on 16:9 sources
+                    std_crop_x = f"min(max(0,iw*({cx_expr})-ow/2),iw-ow)" if cx_expr else (f"min(max(0,iw*{cx:.4f}-ow/2),iw-ow)" if has_face else "(iw-ow)/2")
                     filters = [
                         (
                             "crop=w='if(gt(iw/ih,9/16),trunc(ih*9/16/2)*2,iw)':"
                             "h='if(gt(iw/ih,9/16),trunc(ih/2)*2,trunc(iw*16/9/2)*2)':"
-                            f"x='min(max(0,iw*{cx_val:.4f}-ow/2),iw-ow)':y='(ih-oh)/2'"
+                            f"x='{std_crop_x}':y='(ih-oh)/2'"
                         ),
-                        f"scale={render_w}:{render_h}:flags=bicubic",
+                        f"scale={render_w}:{render_h}:flags={eff_scale_flags}",
                     ]
                 if request.quality != "high":
                     filters.append("fps=30")
@@ -5122,7 +5180,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                         cine_w = round(render_w * 1.045 / 2) * 2
                         cine_h = round(render_h * 1.045 / 2) * 2
                         filters.extend([
-                            f"scale={cine_w}:{cine_h}:flags=bicubic",
+                            f"scale={cine_w}:{cine_h}:flags={eff_scale_flags}",
                             f"crop={render_w}:{render_h}:x='(in_w-out_w)*(0.5+0.30*sin(t))':y='(in_h-out_h)*(0.5+0.15*sin(t))'",
                         ])
                     filters.extend([
@@ -5133,7 +5191,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                 if eff_grade_vf:
                     filters.append(eff_grade_vf)
                 if eff_rhythm_zoom:
-                    filters.append(_rhythm_zoom_filter(render_w, render_h).lstrip(","))
+                    filters.append(_rhythm_zoom_filter(render_w, render_h, use_lanczos=(is_clipx or is_viral_hook or request.ultra_quality)).lstrip(","))
                 filters.extend(["setsar=1", "format=yuv420p"])
                 render_graph = ",".join(filters)
                 use_fc = False
@@ -5146,7 +5204,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
 
             fast_encoder = get_fast_video_encoder(
                 threads=threads_per_job,
-                quality="high" if request.ultra_quality else request.quality,
+                quality="high" if (request.ultra_quality or is_clipx or is_viral_hook) else request.quality,
             )
             command(_build_ffmpeg_render_cmd(
                 seek_start,
@@ -5593,6 +5651,7 @@ def _compact_speech_source(
 
 
 _ULTRA_SILK_VF = "hqdn3d=1.2:0.9:2.0:1.6,unsharp=3:3:0.32:3:3:0.12,eq=contrast=1.08:brightness=0.03:saturation=1.28:gamma=1.04,colorbalance=rs=0.03:gs=0.01:bs=-0.02"
+_HD_CLIPX_VF = "hqdn3d=1.0:0.75:1.8:1.4,unsharp=5:5:0.85:3:3:0.40,eq=contrast=1.07:saturation=1.14:brightness=0.015"
 _VISUAL_EFFECTS_VF = {
     "lofi": "eq=contrast=0.90:brightness=0.04:saturation=0.76,colorbalance=rs=0.05:bs=-0.05",
     "sad": "eq=contrast=0.96:brightness=-0.04:saturation=0.62,colorbalance=bs=0.07:gs=0.01:rs=-0.03",
@@ -5670,14 +5729,18 @@ def _blurred_fit_filter_fc(
     *,
     post_vf: str = "",
     out_label: str = "base",
+    fg_ratio: float = 0.72,
+    scale_flags: str = "bicubic",
+    cx_expr: str | None = None,
 ) -> str:
-    """Build 9:16 atmospheric blurred background behind bold 72%-height center-zoomed foreground (matches reference Shorts framing)."""
-    fg_h = round(height * 0.72 / 2) * 2
+    """Build 9:16 atmospheric blurred background behind sharp center/face-tracked foreground."""
+    fg_h = round(height * max(0.45, min(0.92, fg_ratio)) / 2) * 2
     bg_eq = ",eq=brightness=-0.16:saturation=0.95"
+    crop_x = f"min(max(0,iw*({cx_expr})-ow/2),iw-ow)" if cx_expr else "(iw-ow)/2"
     fg_chain = (
         f"[{in_label}]split=2[_bg][_fg];"
-        f"[_bg]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},gblur=sigma=22{bg_eq}[_bgb];"
-        f"[_fg]scale={width}:{fg_h}:force_original_aspect_ratio=increase:flags=bicubic,crop={width}:{fg_h}:(iw-ow)/2:(ih-oh)/2,setsar=1[_fgs];"
+        f"[_bg]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},gblur=sigma=24{bg_eq}[_bgb];"
+        f"[_fg]scale={width}:{fg_h}:force_original_aspect_ratio=increase:flags={scale_flags},crop={width}:{fg_h}:'{crop_x}':(ih-oh)/2,setsar=1[_fgs];"
         f"[_bgb][_fgs]overlay=(W-w)/2:(H-h)/2"
     )
     if post_vf:
@@ -5685,12 +5748,13 @@ def _blurred_fit_filter_fc(
     return f"{fg_chain}[{out_label}]"
 
 
-def _rhythm_zoom_filter(width: int, height: int) -> str:
+def _rhythm_zoom_filter(width: int, height: int, *, use_lanczos: bool = False) -> str:
     """Return subtle rhythmic push-zoom crop filtergraph fragment safely scaled to target dimensions."""
     pulse_w = round(width * 1.07 / 2) * 2
     pulse_h = round(height * 1.07 / 2) * 2
+    s_flag = "lanczos" if use_lanczos else "fast_bilinear"
     return (
-        f",scale={pulse_w}:{pulse_h}:flags=fast_bilinear,"
+        f",scale={pulse_w}:{pulse_h}:flags={s_flag},"
         f"crop=w={width}:h={height}:"
         "x='trunc((in_w-out_w)*0.5*(1+0.42*sin(t*1.5)))':"
         "y='trunc((in_h-out_h)*0.5*(1+0.30*cos(t*1.5)))'"
@@ -5787,7 +5851,7 @@ def _build_viral_template_overlay_png(
     accent_rgb: tuple[int, int, int] = (250, 204, 21),
 ) -> Path | None:
     """Build transparent RGBA cinema/tweet overlay PNG sized cleanly to (width x height) for any aspect ratio."""
-    if template_name not in ("pro_cinema", "glass_tweet") or out_path is None:
+    if template_name not in ("pro_cinema", "glass_tweet", "viral_hook") or out_path is None:
         return None
     from PIL import Image, ImageDraw
 
@@ -5832,7 +5896,40 @@ def _build_viral_template_overlay_png(
     if not clean_handle.startswith("@"):
         clean_handle = f"@{clean_handle}"
 
-    if template_name == "pro_cinema":
+    if template_name == "viral_hook":
+        # Clean black letterbox framing + 2-line white/yellow bold display hook directly above center video + subtle bottom watermark
+        from textwrap import wrap
+        top_band_end = round(height * 0.30)
+        bot_band_start = round(height * 0.70)
+        draw.rectangle([0, 0, width, top_band_end], fill=(0, 0, 0, 255))
+        draw.rectangle([0, bot_band_start, width, height], fill=(0, 0, 0, 255))
+        if clean_hook:
+            f_hook = _pick_pil_font(sans_bold, max(22, round(38 * scale_f)))
+            hook_lines = wrap(clean_hook, width=30)[:2]
+            while hook_lines and max(draw.textlength(ln, font=f_hook) for ln in hook_lines) > width * 0.90:
+                cur_sz = getattr(f_hook, "size", 36)
+                if cur_sz <= 20:
+                    break
+                f_hook = _pick_pil_font(sans_bold, cur_sz - 3)
+            # If 2 lines still truncated a 3rd line, wrap wider so punch word isn't dropped
+            if len(wrap(clean_hook, width=30)) > 2:
+                hook_lines = wrap(clean_hook, width=36)[:2]
+                while hook_lines and max(draw.textlength(ln, font=f_hook) for ln in hook_lines) > width * 0.92:
+                    cur_sz = getattr(f_hook, "size", 32)
+                    if cur_sz <= 18:
+                        break
+                    f_hook = _pick_pil_font(sans_bold, cur_sz - 3)
+            line_h = round(46 * scale_f)
+            start_y = top_band_end - round(22 * scale_f) - len(hook_lines) * line_h
+            for li, line in enumerate(hook_lines):
+                w_ln = draw.textlength(line, font=f_hook)
+                col = (250, 204, 21, 255) if (li == len(hook_lines) - 1 and len(hook_lines) > 1) else (255, 255, 255, 255)
+                draw.text(((width - w_ln) / 2, start_y + li * line_h), line, font=f_hook, fill=col)
+        f_wm = _pick_pil_font(sans_bold, max(14, round(20 * scale_f)))
+        wm_up = clean_handle.upper()
+        w_wm = draw.textlength(wm_up, font=f_wm)
+        draw.text(((width - w_wm) / 2, bot_band_start - round(34 * scale_f)), wm_up, font=f_wm, fill=(250, 204, 21, 210))
+    elif template_name == "pro_cinema":
         top_h = round(height * 0.25)
         bot_start = round(height * 0.72)
         for y in range(top_h):
@@ -5917,7 +6014,7 @@ def _build_viral_template_overlay_png(
 class EditRequest(BaseModel):
     background: Literal["black", "white", "blur"] = "black"
     visual_effect: Literal["original", "lofi", "sad", "romantic", "mono", "vivid", "ultra_silk"] = "original"
-    viral_template: Literal["none", "pro_cinema", "glass_tweet"] = "none"
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook"] = "none"
     auto_silence_cut: bool = False
     progress_bar: bool = False
     voice_boost: bool = False
@@ -6020,9 +6117,11 @@ def edit_clip(
     render_duration = max(0.5, end - request.trim_start)
 
     look = _VISUAL_EFFECTS_VF.get(request.visual_effect)
-    use_ultra = bool(request.ultra_quality or request.visual_effect == "ultra_silk") and not request.fast_export
-    use_voice_boost = bool(request.voice_boost or request.ultra_quality or request.visual_effect == "ultra_silk")
-    show_progress = bool(request.progress_bar or request.viral_template != "none")
+    if request.viral_template in ("clipx_hd", "viral_hook") and not look:
+        look = _HD_CLIPX_VF
+    use_ultra = bool(request.ultra_quality or request.visual_effect == "ultra_silk" or request.viral_template in ("clipx_hd", "viral_hook")) and not request.fast_export
+    use_voice_boost = bool(request.voice_boost or request.ultra_quality or request.visual_effect == "ultra_silk" or request.viral_template in ("clipx_hd", "viral_hook"))
+    show_progress = False if request.viral_template in ("clipx_hd", "viral_hook") else bool(request.progress_bar or request.viral_template != "none")
     # Scale to cover the canvas, then crop at the requested normalized position.
     zoom = request.zoom
     x = max(-1.0, min(1.0, request.offset_x))
@@ -6116,7 +6215,7 @@ def edit_clip(
     callout_png: Path | None = None
     try:
         title = " ".join(request.top_title.split())
-        if request.viral_template in ("pro_cinema", "glass_tweet"):
+        if request.viral_template in ("pro_cinema", "glass_tweet", "viral_hook"):
             template_png = _build_viral_template_overlay_png(
                 width, height, request.viral_template, hook_text=title, out_path=template_overlay_file,
             )
@@ -6775,7 +6874,7 @@ _REQ_ALLOWED_ENUMS = {
     "video_fit": {"contain", "cover", "split"},
     "background": {"blur", "black", "white"},
     "visual_effect": {"original", "lofi", "sad", "romantic", "mono", "vivid", "ultra_silk"},
-    "viral_template": {"none", "pro_cinema", "glass_tweet"},
+    "viral_template": {"none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook"},
     "title_style": {"light", "dark"},
     "quality": {"standard", "high", "compact"},
     "logo_position": {"top-right", "top-left", "top-center", "bottom-right", "bottom-left", "bottom-center", "custom"},

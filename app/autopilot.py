@@ -408,7 +408,7 @@ class AutopilotEngine:
                     channel_input[:240],
                     channel_id,
                     channel_name[:80],
-                    payload.get("viral_template") if payload.get("viral_template") in ("none", "pro_cinema", "glass_tweet") else "pro_cinema",
+                    payload.get("viral_template") if payload.get("viral_template") in ("none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook") else "clipx_hd",
                     1 if payload.get("ultra_quality", True) else 0,
                     1 if payload.get("auto_silence_cut", True) else 0,
                     1 if payload.get("voice_boost", True) else 0,

@@ -384,6 +384,126 @@ def detect_webcam_box(
             cap.release()
 
 
+def detect_face_timeline(
+    video_path: str,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+    interval_sec: float = 1.6,
+    max_keyframes: int = 16,
+) -> tuple[list[tuple[float, float]], float, float, bool]:
+    """Track the active speaker's horizontal face center over time for smart 9:16 panning.
+
+    Returns ([(t_rel, cx), ...], median_cx, median_cy, face_detected).
+    """
+    cap = None
+    try:
+        if cv2 is None or not hasattr(cv2, "VideoCapture"):
+            return [], 0.5, 0.5, False
+        path = Path(video_path)
+        if not path.is_file():
+            return [], 0.5, 0.5, False
+
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            return [], 0.5, 0.5, False
+
+        frontal, profile, alt = _get_cascades()
+        if frontal is None or frontal.empty():
+            return [], 0.5, 0.5, False
+
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        total_sec = total_frames / fps
+
+        s_sec = max(0.0, float(start_sec))
+        e_sec = min(total_sec, float(end_sec)) if (end_sec is not None and end_sec > s_sec) else total_sec
+        dur_sec = max(0.4, e_sec - s_sec)
+        count = max(2, min(max_keyframes, int(round(dur_sec / max(0.8, interval_sec))) + 1))
+
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        raw_hits: list[tuple[float, float, float]] = []
+        for i in range(count):
+            t_rel = (i / max(1, count - 1)) * dur_sec
+            abs_sec = min(total_sec - 0.05, s_sec + t_rel)
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, abs_sec) * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            height, width = frame.shape[:2]
+            if height <= 0 or width <= 0:
+                continue
+            target_w = min(480, width)
+            if width > target_w:
+                target_h = max(1, round(height * target_w / width))
+                small = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
+            else:
+                small = frame
+            sh, sw = small.shape[:2]
+            gray_raw = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            gray = clahe.apply(gray_raw)
+            min_face = (max(16, sw // 26), max(16, sh // 26))
+            faces = _detect_faces_gray(gray, frontal, alt, profile, min_face)
+            if len(faces) > 0:
+                fx, fy, fw, fh = max(faces, key=lambda f: int(f[2]) * int(f[3]))
+                cx = round(_clamp((float(fx) + float(fw) / 2.0) / sw, 0.08, 0.92), 4)
+                cy = round(_clamp((float(fy) + float(fh) / 2.0) / sh, 0.10, 0.90), 4)
+                raw_hits.append((round(t_rel, 2), cx, cy))
+            else:
+                corner_hit = _scan_corner_zones_for_face(gray_raw, frontal, alt, profile)
+                if corner_hit is not None:
+                    raw_hits.append((round(t_rel, 2), round(_clamp(corner_hit[0], 0.08, 0.92), 4), round(_clamp(corner_hit[1], 0.10, 0.90), 4)))
+
+        if not raw_hits:
+            return [], 0.5, 0.5, False
+
+        med_cx = float(median(h[1] for h in raw_hits))
+        med_cy = float(median(h[2] for h in raw_hits))
+
+        # Temporal smoothing + deadzone compression to prevent micro-jitter
+        smoothed: list[tuple[float, float]] = []
+        ema_cx = raw_hits[0][1]
+        for t_rel, cx, _ in raw_hits:
+            if abs(cx - ema_cx) > 0.24:
+                ema_cx = cx  # instant jump across hard camera cut
+            elif abs(cx - ema_cx) >= 0.03:
+                ema_cx = 0.55 * cx + 0.45 * ema_cx
+            val = round(ema_cx, 4)
+            if not smoothed or abs(val - smoothed[-1][1]) >= 0.035:
+                smoothed.append((t_rel, val))
+        if smoothed[-1][0] < dur_sec:
+            smoothed.append((round(dur_sec, 2), smoothed[-1][1]))
+        return smoothed[:max_keyframes], round(med_cx, 4), round(med_cy, 4), True
+    except Exception:
+        return [], 0.5, 0.5, False
+    finally:
+        if cap is not None:
+            cap.release()
+
+
+def build_smart_face_crop_expr(
+    timeline: list[tuple[float, float]],
+    fallback_cx: float = 0.5,
+) -> str:
+    """Build a safe piecewise-linear FFmpeg normalized cx(t) expression for crop x='min(max(0,iw*EXPR-ow/2),iw-ow)'."""
+    if not timeline:
+        return f"{fallback_cx:.4f}"
+    if len(timeline) == 1:
+        return f"{timeline[0][1]:.4f}"
+
+    expr = f"{timeline[-1][1]:.4f}"
+    for i in range(len(timeline) - 2, -1, -1):
+        t0, x0 = timeline[i]
+        t1, x1 = timeline[i + 1]
+        dt = max(0.05, t1 - t0)
+        if abs(x1 - x0) > 0.24:
+            seg_expr = f"{x0:.4f}"  # hold before hard camera cut
+        else:
+            slope = (x1 - x0) / dt
+            seg_expr = f"({x0:.4f}+({slope:.5f})*(t-{t0:.2f}))"
+        expr = f"if(lt(t,{t1:.2f}),{seg_expr},{expr})"
+    return expr
+
+
 def auto_frame(video_path: str) -> dict:
     """Suggest stable framing from sparsely sampled frames, without rendering."""
     cx, cy, has_face = detect_clip_face_center(video_path, samples=MAX_SAMPLES)

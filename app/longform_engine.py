@@ -179,6 +179,10 @@ class LongFormEngine:
                 db.execute("ALTER TABLE longform_settings ADD COLUMN night_window_only INTEGER NOT NULL DEFAULT 1")
             if "publish_hour_ist" not in cols:
                 db.execute("ALTER TABLE longform_settings ADD COLUMN publish_hour_ist INTEGER NOT NULL DEFAULT 19")
+            if "enhance_4k" not in cols:
+                db.execute("ALTER TABLE longform_settings ADD COLUMN enhance_4k INTEGER NOT NULL DEFAULT 1")
+            if "output_resolution" not in cols:
+                db.execute("ALTER TABLE longform_settings ADD COLUMN output_resolution TEXT NOT NULL DEFAULT '1440p'")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS longform_runs (
                     id TEXT PRIMARY KEY,
@@ -228,6 +232,8 @@ class LongFormEngine:
             "publish_hour_utc": int(d.get("publish_hour_utc") or 15),
             "night_window_only": bool(d.get("night_window_only", 1)),
             "publish_hour_ist": int(d.get("publish_hour_ist") if d.get("publish_hour_ist") is not None else 19),
+            "enhance_4k": bool(d.get("enhance_4k", 1)),
+            "output_resolution": str(d.get("output_resolution") or "1440p") if str(d.get("output_resolution") or "1440p") in ("1080p", "1440p", "4k") else "1440p",
             "promo_cta": d.get("promo_cta") or "Create Shorts from long videos in 30s: https://clipcraft-ai-studio.pages.dev",
             "last_run_date": d.get("last_run_date") or "",
         }
@@ -247,6 +253,9 @@ class LongFormEngine:
         new_hour = max(0, min(23, int(patch["publish_hour_utc"] if patch.get("publish_hour_utc") is not None else cur["publish_hour_utc"])))
         new_night = bool(patch["night_window_only"]) if "night_window_only" in patch and patch["night_window_only"] is not None else cur["night_window_only"]
         new_pub_ist = max(0, min(23, int(patch["publish_hour_ist"] if patch.get("publish_hour_ist") is not None else cur["publish_hour_ist"])))
+        new_enh4k = bool(patch["enhance_4k"]) if "enhance_4k" in patch and patch["enhance_4k"] is not None else cur["enhance_4k"]
+        raw_res = str(patch.get("output_resolution") or cur["output_resolution"]).strip().lower()
+        new_res = raw_res if raw_res in ("1080p", "1440p", "4k") else cur["output_resolution"]
         new_cta = str(patch["promo_cta"]).strip()[:300] if patch.get("promo_cta") is not None else cur["promo_cta"]
 
         with self._connect() as db:
@@ -255,7 +264,7 @@ class LongFormEngine:
                    SET enabled = ?, brand_name = ?, voice_name = ?, target_minutes = ?,
                        review_before_publish = ?, target_youtube_id = ?, teaser_youtube_id = ?,
                        pexels_api_key = ?, elevenlabs_api_key = ?, publish_hour_utc = ?,
-                       night_window_only = ?, publish_hour_ist = ?, promo_cta = ?
+                       night_window_only = ?, publish_hour_ist = ?, enhance_4k = ?, output_resolution = ?, promo_cta = ?
                    WHERE id = 1""",
                 (
                     1 if new_enabled else 0,
@@ -270,6 +279,8 @@ class LongFormEngine:
                     new_hour,
                     1 if new_night else 0,
                     new_pub_ist,
+                    1 if new_enh4k else 0,
+                    new_res,
                     new_cta,
                 ),
             )
@@ -1275,9 +1286,16 @@ class LongFormEngine:
         visual_anim_png: Path,
         srt_path: Path,
         out_mp4: Path,
+        enhance_4k: bool = True,
+        output_resolution: str = "1440p",
     ) -> None:
         dur = max(2.0, duration)
         srt_esc = str(srt_path).replace("\\", "/").replace(":", "\\:")
+        res_map = {"1080p": (1920, 1080), "1440p": (2560, 1440), "4k": (3840, 2160)}
+        out_w, out_h = res_map.get((output_resolution or "1440p").lower(), (2560, 1440)) if enhance_4k else (1280, 720)
+        bar_top = max(36, round(out_h * 0.055))
+        bar_bot = max(52, round(out_h * 0.080))
+        scrim_h = max(88, round(out_h * 0.145))
         sub_style = (
             "FontName=DejaVu Sans,FontSize=18,Bold=1,"
             "PrimaryColour=&H00F8FAFC,OutlineColour=&H00050810,BackColour=&H96000000,"
@@ -1292,7 +1310,7 @@ class LongFormEngine:
         trans = ("wiperight", "wipeup", "slideright", "fadeblack")[idx % 4]
         cut_trans = ("fadeblack", "slideright", "wipeleft", "zoomin")[idx % 4]
 
-        # Audio mix (normalize=0 so BGM & SFX stay clearly audible + sidechain ducking under voiceover!)
+        # Audio mix (normalize=0 so BGM & SFX stay clearly audible + sidechain ducking + 4K compressor/limiter!)
         if has_broll and dur >= 14.0:
             mid1_ms = max(100, int((dur * 0.42 - 0.20) * 1000))
             mid2_ms = max(200, int((dur * 0.76 - 0.20) * 1000))
@@ -1317,20 +1335,33 @@ class LongFormEngine:
             "[2:a]volume=0.28[bgm_raw];"
             "[bgm_raw][vo_sc]sidechaincompress=threshold=0.04:ratio=2.8:attack=35:release=320[bgm];"
             f"{sfx_chain}"
-            "[vo_mix][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[aout]"
+            "[vo_mix][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,"
+            "acompressor=threshold=0.125:ratio=2:makeup=1.25,alimiter=limit=0.95:level=0[aout]"
         )
 
-        # Movie-grade finishing: teal/amber film color balance, 35mm grain, deep vignette, widescreen bars & CAPITAL subtitles
-        fx_finish = (
-            "colorbalance=rs=-0.04:gs=-0.01:bs=0.06:rm=0.02:gm=-0.01:bm=-0.03:rh=0.05:gh=0.01:bh=-0.04,"
-            "eq=contrast=1.12:saturation=0.84:brightness=-0.03,"
-            "vignette=PI/4,"
-            "noise=alls=4:allf=t,"
-            "drawbox=x=0:y=ih-160:w=iw:h=102:color=black@0.42:t=fill,"
-            "drawbox=x=0:y=0:w=iw:h=40:color=black:t=fill,"
-            "drawbox=x=0:y=ih-58:w=iw:h=58:color=black:t=fill,"
-            f"subtitles='{srt_esc}':force_style='{sub_style}'"
+        # Auto 4K Polish Filter + Movie-grade finishing (Lanczos upscale + unsharp + film LUT + grain + cinema bars + CAPITAL subtitles)
+        scale_4k = f"scale={out_w}:{out_h}:flags=lanczos+accurate_rnd+full_chroma_int," if (out_w != 1280 or out_h != 720) else ""
+        polish_4k = (
+            f"{scale_4k}"
+            "hqdn3d=0.9:0.7:1.5:1.2,"
+            "unsharp=5:5:0.85:3:3:0.40,"
+            "eq=contrast=1.10:saturation=0.94:brightness=-0.02,"
+            if enhance_4k
+            else "eq=contrast=1.10:saturation=0.84:brightness=-0.03,"
         )
+        fx_finish = (
+            f"{polish_4k}"
+            "colorbalance=rs=-0.04:gs=-0.01:bs=0.06:rm=0.02:gm=-0.01:bm=-0.03:rh=0.05:gh=0.01:bh=-0.04,"
+            "vignette=PI/4,"
+            "noise=alls=3:allf=t,"
+            f"drawbox=x=0:y=ih-{bar_bot + scrim_h}:w=iw:h={scrim_h}:color=black@0.44:t=fill,"
+            f"drawbox=x=0:y=0:w=iw:h={bar_top}:color=black:t=fill,"
+            f"drawbox=x=0:y=ih-{bar_bot}:w=iw:h={bar_bot}:color=black:t=fill,"
+            f"subtitles='{srt_esc}':force_style='{sub_style}',"
+            "setsar=1,format=yuv420p"
+        )
+        v_crf = "17" if enhance_4k else "22"
+        a_br = "256k" if enhance_4k else "192k"
 
         if has_broll and dur >= 14.0:
             # 3-shot high-retention pacing (~5-12s per shot) with smooth xfade transitions + SFX hits
@@ -1374,8 +1405,8 @@ class LongFormEngine:
                 + anim_in
                 + [
                     "-filter_complex", fc, "-map", "[v]", "-map", "[aout]", "-t", f"{dur:.2f}",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", v_crf, "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", a_br, "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest",
                     str(out_mp4),
                 ]
             )
@@ -1430,8 +1461,8 @@ class LongFormEngine:
                 + anim_in
                 + [
                     "-filter_complex", fc, "-map", "[v]", "-map", "[aout]", "-t", f"{dur:.2f}",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", v_crf, "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", a_br, "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest",
                     str(out_mp4),
                 ]
             )
@@ -1448,8 +1479,8 @@ class LongFormEngine:
                 "-i", str(audio_mp3), "-stream_loop", "-1", "-i", str(ambient_bed), "-i", str(whoosh_sfx),
                 "-loop", "1", "-framerate", "24", "-t", f"{dur:.2f}", "-i", str(visual_anim_png),
                 "-filter_complex", fc, "-map", "[v]", "-map", "[aout]", "-t", f"{dur:.2f}",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", v_crf, "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", a_br, "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest",
                 str(out_mp4),
             ]
         subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=240)
@@ -1643,6 +1674,8 @@ class LongFormEngine:
                         visual_anim_png=v_anim_png,
                         srt_path=srt_path,
                         out_mp4=scene_mp4,
+                        enhance_4k=bool(cfg.get("enhance_4k", True)),
+                        output_resolution=str(cfg.get("output_resolution") or "1440p"),
                     )
                     scene_files.append(scene_mp4)
                     pct = 35 + int(((i + 1) / max(1, len(beats))) * 45)
@@ -1826,6 +1859,8 @@ class LongFormSettingsPatch(BaseModel):
     publish_hour_utc: int | None = Field(default=None, ge=0, le=23)
     night_window_only: bool | None = None
     publish_hour_ist: int | None = Field(default=None, ge=0, le=23)
+    enhance_4k: bool | None = None
+    output_resolution: str | None = Field(default=None, max_length=12)
     promo_cta: str | None = Field(default=None, max_length=300)
 
 
