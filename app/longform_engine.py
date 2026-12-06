@@ -783,7 +783,7 @@ class LongFormEngine:
         return _try_nasa() or _try_archive()
 
     def _ensure_ambient_bed(self, mood_idx: int = 0) -> Path:
-        """Return a seamless loopable studio dark documentary BGM track across 3 narrative moods."""
+        """Return a rich, cinematic documentary BGM track (sub pulse, dark pad, rhythmic tick) across 3 moods."""
         mood = mood_idx % 3
         mood_mp3 = self.long_dir / f"custom_bgm_m{mood}.mp3"
         if mood_mp3.is_file() and mood_mp3.stat().st_size > 10_000:
@@ -791,7 +791,7 @@ class LongFormEngine:
         custom = self.long_dir / "custom_bgm.mp3"
         if custom.is_file() and custom.stat().st_size > 10_000:
             return custom
-        bed_path = self.long_dir / f"_ambient_bed_m{mood}_v2.wav"
+        bed_path = self.long_dir / f"_ambient_bed_m{mood}_v3.wav"
         if bed_path.is_file() and bed_path.stat().st_size > 100_000:
             return bed_path
         sr = 44100
@@ -799,18 +799,35 @@ class LongFormEngine:
         n_samples = int(sr * dur_s)
         buf = bytearray()
         two_pi = 2.0 * math.pi
-        roots = ((73.5, 110.0, 147.0), (82.4, 123.5, 164.8), (65.4, 98.0, 130.8))[mood]
+        # Minor documentary progressions per mood (change chord every 4s)
+        progs = (
+            ((55.0, 82.4, 110.0, 130.8), (49.0, 73.5, 98.0, 116.5), (43.65, 65.4, 87.3, 103.8), (49.0, 73.5, 98.0, 123.5)),
+            ((65.4, 98.0, 130.8, 155.6), (58.3, 87.3, 116.5, 138.6), (51.9, 77.8, 103.8, 123.5), (58.3, 87.3, 116.5, 146.8)),
+            ((49.0, 73.5, 98.0, 116.5), (43.65, 65.4, 87.3, 103.8), (41.2, 61.7, 82.4, 98.0), (46.25, 69.3, 92.5, 110.0)),
+        )[mood]
+        noise_state = 13579
         for n in range(n_samples):
             t = n / sr
-            lfo = 0.65 + 0.35 * math.sin(two_pi * 0.125 * t)
-            tick = 1.0 + (0.28 * math.exp(-((t % 0.5) * 14.0)) if mood == 1 else 0.12 * math.sin(two_pi * 0.5 * t))
+            chord = progs[int(t // 4.0) % 4]
+            # Warm analog-style sub-bass pulse (eighth-note documentary drive)
+            beat_pos = t % 0.5
+            sub_env = 0.55 + 0.45 * math.exp(-beat_pos * 7.5)
+            sub_bass = math.sin(two_pi * chord[0] * t) * sub_env * 0.48
+            # Rich detuned minor pad
+            shimmer = 0.72 + 0.28 * math.sin(two_pi * 0.25 * t)
             pad = (
-                0.46 * math.sin(two_pi * roots[0] * t)
-                + 0.28 * math.sin(two_pi * roots[1] * t)
-                + 0.16 * math.sin(two_pi * roots[2] * t)
-                + 0.08 * math.sin(two_pi * (roots[1] * 2.0) * t) * lfo
-            ) * tick
-            pcm = int(max(-1.0, min(1.0, pad * 0.42)) * 32767)
+                0.28 * math.sin(two_pi * chord[1] * t)
+                + 0.20 * math.sin(two_pi * chord[2] * t)
+                + 0.14 * math.sin(two_pi * chord[3] * t) * shimmer
+                + 0.07 * math.sin(two_pi * (chord[2] * 1.004) * t)
+            )
+            # Subtle investigative clock tick every 0.5s (soft high-mid transient)
+            noise_state = (1103515245 * noise_state + 12345) & 0x7FFFFFFF
+            wn = (noise_state / 1073741824.0) - 1.0
+            tick_env = math.exp(-beat_pos * 55.0) * (1.0 if int(t * 2) % 2 == 0 else 0.55)
+            tick = (0.14 * math.sin(two_pi * 1150.0 * t) + 0.08 * wn) * tick_env
+            sample = max(-1.0, min(1.0, (sub_bass + pad + tick) * 0.78))
+            pcm = int(sample * 32767)
             buf.extend(struct.pack("<hh", pcm, pcm))
         with wave.open(str(bed_path), "wb") as wf:
             wf.setnchannels(2)
@@ -820,22 +837,34 @@ class LongFormEngine:
         return bed_path
 
     def _ensure_whoosh_sfx(self) -> Path:
-        """Synthesize a crisp cinematic low-end boom + soft sweep transition SFX."""
-        sfx_path = self.long_dir / "_whoosh_hit_v1.wav"
+        """Synthesize a crisp cinematic low-end boom + airy whoosh transition SFX."""
+        sfx_path = self.long_dir / "_whoosh_hit_v2.wav"
         if sfx_path.is_file() and sfx_path.stat().st_size > 20_000:
             return sfx_path
         sr = 44100
-        dur_s = 0.8
+        dur_s = 0.85
         n_samples = int(sr * dur_s)
         buf = bytearray()
         two_pi = 2.0 * math.pi
+        noise_state = 98765
+        lp = 0.0
         for n in range(n_samples):
             t = n / sr
-            env = math.sin(math.pi * min(1.0, t / 0.12)) if t < 0.06 else math.exp(-(t - 0.06) * 5.2)
-            freq = 92.0 - 48.0 * (t / dur_s)
-            sub = math.sin(two_pi * freq * t) * env
-            air = math.sin(two_pi * (180.0 + 90.0 * math.sin(t * 9.0)) * t) * env * 0.18
-            pcm = int(max(-1.0, min(1.0, (sub * 0.65 + air) * 0.85)) * 32767)
+            # Pre-whoosh swell into punchy impact at t=0.14s, then sub tail
+            if t < 0.14:
+                swell = (t / 0.14) ** 2
+                hit_env = swell * 0.65
+            else:
+                hit_env = math.exp(-(t - 0.14) * 5.0)
+            freq = 120.0 - 78.0 * min(1.0, max(0.0, t - 0.10) / 0.55)
+            sub = math.sin(two_pi * freq * t) * hit_env
+            # Filtered airy sweep
+            noise_state = (1103515245 * noise_state + 12345) & 0x7FFFFFFF
+            wn = (noise_state / 1073741824.0) - 1.0
+            lp = 0.86 * lp + 0.14 * wn
+            air_env = math.sin(math.pi * min(1.0, t / 0.35)) if t < 0.35 else math.exp(-(t - 0.35) * 6.5)
+            air = (lp * 0.65 + math.sin(two_pi * 240.0 * t) * 0.25) * air_env * 0.45
+            pcm = int(max(-1.0, min(1.0, (sub * 0.78 + air) * 0.92)) * 32767)
             buf.extend(struct.pack("<hh", pcm, pcm))
         with wave.open(str(sfx_path), "wb") as wf:
             wf.setnchannels(2)
@@ -909,22 +938,22 @@ class LongFormEngine:
                     im = im.crop((left, top, left + W, top + H))
 
                     # Subtle dark documentary grade + lower-third branded chapter pill
-                    dark_wash = Image.new("RGBA", (W, H), (6, 10, 18, 82))
+                    dark_wash = Image.new("RGBA", (W, H), (5, 9, 16, 98))
                     base_rgba = Image.alpha_composite(im.convert("RGBA"), dark_wash)
                     draw = ImageDraw.Draw(base_rgba, "RGBA")
-                    draw.rectangle([0, H - 150, W, H], fill=(6, 10, 18, 175))
+                    draw.rectangle([0, H - 165, W, H], fill=(5, 8, 15, 185))
                     f_ch = _load_font(20, bold=True)
                     f_st = _load_font(22, bold=True)
                     tag = f"{brand_name.upper()}  //  {chapter.upper()[:28]}"
                     tb = draw.textbbox((0, 0), tag, font=f_ch)
-                    draw.rounded_rectangle([42, 34, 42 + (tb[2] - tb[0]) + 36, 76], radius=10, fill=(8, 12, 22, 205), outline=(56, 189, 248, 190), width=2)
-                    draw.text((60, 44), tag, font=f_ch, fill=(56, 189, 248))
+                    draw.rounded_rectangle([42, 54, 42 + (tb[2] - tb[0]) + 36, 96], radius=10, fill=(8, 12, 22, 210), outline=(56, 189, 248, 195), width=2)
+                    draw.text((60, 64), tag, font=f_ch, fill=(56, 189, 248))
                     if stat_badge:
                         st_txt = stat_badge.upper()[:26]
                         sb = draw.textbbox((0, 0), st_txt, font=f_st)
                         sw = (sb[2] - sb[0]) + 36
-                        draw.rounded_rectangle([W - sw - 42, 34, W - 42, 78], radius=10, fill=(244, 63, 94, 225))
-                        draw.text((W - sw - 24, 45), st_txt, font=f_st, fill=(255, 255, 255))
+                        draw.rounded_rectangle([W - sw - 42, 54, W - 42, 98], radius=10, fill=(244, 63, 94, 230))
+                        draw.text((W - sw - 24, 65), st_txt, font=f_st, fill=(255, 255, 255))
                     base_rgba.convert("RGB").save(out_jpg, "JPEG", quality=92)
                     seen_urls.add(img_url)
                     return True
@@ -1220,25 +1249,25 @@ class LongFormEngine:
                 words = txt.split()
                 st = float(item.get("start") or 0.0)
                 en = max(st + 0.5, float(item.get("end") or (st + 1.0)))
-                groups = [" ".join(words[i : i + 7]) for i in range(0, len(words), 7)] or [txt]
+                groups = [" ".join(words[i : i + 5]) for i in range(0, len(words), 5)] or [txt]
                 total_chars = max(1, sum(len(g) for g in groups))
                 cur = st
                 for g in groups:
                     share = (en - st) * (len(g) / total_chars)
-                    nxt = min(en, cur + max(0.45, share))
-                    chunks.append((cur, max(cur + 0.45, nxt), g))
+                    nxt = min(en, cur + max(0.42, share))
+                    chunks.append((cur, max(cur + 0.42, nxt), g))
                     cur = nxt
         else:
             words = fallback_text.split()
-            groups = [" ".join(words[i : i + 7]) for i in range(0, len(words), 7)] or [fallback_text]
+            groups = [" ".join(words[i : i + 5]) for i in range(0, len(words), 5)] or [fallback_text]
             step = total_dur / max(1, len(groups))
             for idx, g in enumerate(groups):
                 chunks.append((idx * step, (idx + 1) * step, g))
 
         lines = []
         for idx, (st, en, txt) in enumerate(chunks, 1):
-            clean = txt.replace("\n", " ").strip()
-            wrapped_lines = textwrap.wrap(clean, width=48)[:2]
+            clean = txt.replace("\n", " ").strip().upper()
+            wrapped_lines = textwrap.wrap(clean, width=38)[:2]
             # Balance lines so a single orphan word doesn't sit alone on line 2
             if len(wrapped_lines) == 2 and len(wrapped_lines[1].split()) == 1 and len(wrapped_lines[0].split()) >= 4:
                 w0 = wrapped_lines[0].split()
@@ -1263,48 +1292,84 @@ class LongFormEngine:
     ) -> None:
         dur = max(2.0, duration)
         srt_esc = str(srt_path).replace("\\", "/").replace(":", "\\:")
-        sub_style = "FontName=DejaVu Sans,FontSize=20,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H000A0E18,Outline=2,Shadow=1,MarginV=22"
+        sub_style = (
+            "FontName=DejaVu Sans,FontSize=20,Bold=1,"
+            "PrimaryColour=&H00F8FAFC,OutlineColour=&H00050810,BackColour=&H96000000,"
+            "BorderStyle=1,Outline=2.6,Shadow=1.6,MarginV=68"
+        )
 
         def _zoom_filter(frames: int, zoom_in: bool) -> str:
-            z = "min(zoom+0.0018,1.18)" if zoom_in else "if(eq(on,1),1.16,max(1.001,zoom-0.0014))"
+            z = "min(zoom+0.0022,1.22)" if zoom_in else "if(eq(on,1),1.20,max(1.001,zoom-0.0018))"
             return f"zoompan=z='{z}':d={max(24, frames)}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720:fps=24"
 
         has_broll = bool((pexels_mp4 and pexels_mp4.is_file()) or (photo_jpg and photo_jpg.is_file()))
-        trans = "wiperight" if (idx % 2 == 0) else "wipeup"
+        trans = ("wiperight", "wipeup", "slideright", "fadeblack")[idx % 4]
+        cut_trans = ("fadeblack", "slideright", "wipeleft", "zoomin")[idx % 4]
 
-        # Audio mix: Voiceover (1.0) + Dark Documentary BGM (0.14) + Whoosh SFX (0.30 at start + optional mid-beat cue)
-        sfx_chain = "[3:a]volume=0.30[sfx];"
+        # Audio mix (normalize=0 so BGM & SFX stay clearly audible + sidechain ducking under voiceover!)
         if has_broll and dur >= 14.0:
-            mid_ms = int(dur * 0.42 * 1000)
-            sfx_chain = f"[3:a]volume=0.30,asplit=2[s1][s2];[s2]adelay={mid_ms}|{mid_ms}[s2d];[s1][s2d]amix=inputs=2:normalize=0[sfx];"
+            mid1_ms = max(100, int((dur * 0.42 - 0.20) * 1000))
+            mid2_ms = max(200, int((dur * 0.76 - 0.20) * 1000))
+            sfx_chain = (
+                f"[3:a]volume=0.58,asplit=3[s1][s2][s3];"
+                f"[s2]adelay={mid1_ms}|{mid1_ms}[s2d];"
+                f"[s3]adelay={mid2_ms}|{mid2_ms}[s3d];"
+                "[s1][s2d][s3d]amix=inputs=3:normalize=0[sfx];"
+            )
+        elif has_broll and dur >= 8.5:
+            mid_ms = max(100, int((dur * 0.52 - 0.20) * 1000))
+            sfx_chain = (
+                f"[3:a]volume=0.58,asplit=2[s1][s2];"
+                f"[s2]adelay={mid_ms}|{mid_ms}[s2d];"
+                "[s1][s2d]amix=inputs=2:normalize=0[sfx];"
+            )
+        else:
+            sfx_chain = "[3:a]volume=0.58[sfx];"
+
         audio_filter = (
-            "[1:a]volume=1.0[vo];"
-            "[2:a]volume=0.14[bgm];"
+            "[1:a]volume=1.0,asplit=2[vo_sc][vo_mix];"
+            "[2:a]volume=0.28[bgm_raw];"
+            "[bgm_raw][vo_sc]sidechaincompress=threshold=0.04:ratio=2.8:attack=35:release=320[bgm];"
             f"{sfx_chain}"
-            "[vo][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=2[aout]"
+            "[vo_mix][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[aout]"
+        )
+
+        # Movie-grade finishing: teal/amber film color balance, 35mm grain, deep vignette, widescreen bars & CAPITAL subtitles
+        fx_finish = (
+            "colorbalance=rs=-0.04:gs=-0.01:bs=0.06:rm=0.02:gm=-0.01:bm=-0.03:rh=0.05:gh=0.01:bh=-0.04,"
+            "eq=contrast=1.12:saturation=0.84:brightness=-0.03,"
+            "vignette=PI/4,"
+            "noise=alls=4:allf=t,"
+            "drawbox=x=0:y=ih-160:w=iw:h=102:color=black@0.42:t=fill,"
+            "drawbox=x=0:y=0:w=iw:h=40:color=black:t=fill,"
+            "drawbox=x=0:y=ih-58:w=iw:h=58:color=black:t=fill,"
+            f"subtitles='{srt_esc}':force_style='{sub_style}'"
         )
 
         if has_broll and dur >= 14.0:
-            # 3-shot high-retention pacing (~5-12s per shot): B-Roll -> Fern Graphic -> Punched-in B-Roll
-            dur_a = round(dur * 0.42, 2)
-            dur_b = round(dur * 0.34, 2)
-            dur_c = round(max(2.5, dur - dur_a - dur_b), 2)
+            # 3-shot high-retention pacing (~5-12s per shot) with smooth xfade transitions + SFX hits
+            cut_xf = 0.35
+            dur_a = round(dur * 0.42 + cut_xf, 2)
+            dur_b = round(dur * 0.34 + cut_xf, 2)
+            dur_c = round(max(2.5, dur - (dur * 0.76) + cut_xf), 2)
             frames_a = int(dur_a * 24) + 6
-            xf_dur = round(min(1.5, max(0.6, dur_b * 0.35)), 2)
+            xf_dur = round(min(1.3, max(0.55, dur_b * 0.32)), 2)
 
             if pexels_mp4 and pexels_mp4.is_file():
-                broll_in = ["-stream_loop", "-1", "-t", f"{max(dur_a, dur_c) + 1.0:.2f}", "-i", str(pexels_mp4)]
-                broll_a = "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,fps=24,eq=contrast=1.08:saturation=0.88:brightness=-0.04,format=yuv420p,setsar=1,settb=AVTB"
-                broll_c = "scale=1536:864:force_original_aspect_ratio=increase,crop=1280:720,fps=24,eq=contrast=1.14:saturation=0.80:brightness=-0.06,format=yuv420p,setsar=1,settb=AVTB"
+                broll_in = ["-stream_loop", "-1", "-t", f"{max(dur_a, dur_c) + 1.2:.2f}", "-i", str(pexels_mp4)]
+                broll_a = "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,fps=24,eq=contrast=1.10:saturation=0.84:brightness=-0.04,unsharp=5:5:0.45:5:5:0.0,format=yuv420p,setsar=1,settb=AVTB"
+                broll_c = "scale=1536:864:force_original_aspect_ratio=increase,crop=1280:720,fps=24,eq=contrast=1.16:saturation=0.76:brightness=-0.06,unsharp=5:5:0.55:5:5:0.0,format=yuv420p,setsar=1,settb=AVTB"
             else:
-                broll_in = ["-loop", "1", "-framerate", "24", "-t", f"{max(dur_a, dur_c) + 1.0:.2f}", "-i", str(photo_jpg)]
-                broll_a = f"{_zoom_filter(frames_a, zoom_in=(idx % 4 < 2))},format=yuv420p,setsar=1,settb=AVTB"
-                broll_c = "scale=1440:-1,crop=1280:720:x='min(160,t*14)':y='ih/2-360',fps=24,eq=contrast=1.12:brightness=-0.05,format=yuv420p,setsar=1,settb=AVTB"
+                broll_in = ["-loop", "1", "-framerate", "24", "-t", f"{max(dur_a, dur_c) + 1.2:.2f}", "-i", str(photo_jpg)]
+                broll_a = f"{_zoom_filter(frames_a, zoom_in=(idx % 4 < 2))},eq=contrast=1.10:saturation=0.82:brightness=-0.05,unsharp=5:5:0.45:5:5:0.0,format=yuv420p,setsar=1,settb=AVTB"
+                broll_c = "scale=1480:-1,crop=1280:720:x='min(200,t*16)':y='ih/2-360',fps=24,eq=contrast=1.16:saturation=0.74:brightness=-0.07,unsharp=5:5:0.55:5:5:0.0,format=yuv420p,setsar=1,settb=AVTB"
 
             anim_in = [
                 "-loop", "1", "-framerate", "24", "-t", f"{dur_b:.2f}", "-i", str(visual_base_png),
                 "-loop", "1", "-framerate", "24", "-t", f"{dur_b:.2f}", "-i", str(visual_anim_png),
             ]
+            off1 = round(dur_a - cut_xf, 2)
+            off2 = round(off1 + dur_b - cut_xf, 2)
             fc = (
                 "[0:v]split=2[b0][b1];"
                 f"[b0]{broll_a},trim=duration={dur_a:.2f},setpts=PTS-STARTPTS[va];"
@@ -1312,7 +1377,8 @@ class LongFormEngine:
                 "[5:v]scale=1280:720,fps=24,format=yuv420p,setsar=1,settb=AVTB[v_f];"
                 f"[v_b][v_f]xfade=transition={trans}:duration={xf_dur:.2f}:offset=0.25,trim=duration={dur_b:.2f},setpts=PTS-STARTPTS,settb=AVTB[vb];"
                 f"[b1]{broll_c},trim=duration={dur_c:.2f},setpts=PTS-STARTPTS[vc];"
-                f"[va][vb][vc]concat=n=3:v=1:a=0,subtitles='{srt_esc}':force_style='{sub_style}'[v];"
+                f"[va][vb]xfade=transition={cut_trans}:duration={cut_xf:.2f}:offset={off1:.2f}[vab];"
+                f"[vab][vc]xfade=transition=fadeblack:duration={cut_xf:.2f}:offset={off2:.2f},{fx_finish}[v];"
                 f"{audio_filter}"
             )
             cmd = (
@@ -1328,22 +1394,23 @@ class LongFormEngine:
                 ]
             )
         elif has_broll and dur >= 8.5:
-            # Fast 2-shot visual cut (~4-7s each): Real Photo/Video <-> Animated Highlighter or Growing Chart!
-            dur_a = round(dur * 0.52, 2)
-            dur_b = round(max(2.5, dur - dur_a), 2)
+            # Fast 2-shot visual cut (~4-7s each) with xfade transition + SFX
+            cut_xf = 0.35
+            dur_a = round(dur * 0.52 + cut_xf, 2)
+            dur_b = round(max(2.5, dur - (dur * 0.52)), 2)
             frames_a = int(dur_a * 24) + 6
             frames_b = int(dur_b * 24) + 6
             broll_first = (idx % 2 == 0)
             b_dur = dur_a if broll_first else dur_b
             anim_dur = dur_b if broll_first else dur_a
-            xf_dur = round(min(1.5, max(0.6, anim_dur * 0.35)), 2)
+            xf_dur = round(min(1.3, max(0.55, anim_dur * 0.32)), 2)
 
             if pexels_mp4 and pexels_mp4.is_file():
                 broll_in = ["-stream_loop", "-1", "-t", f"{b_dur:.2f}", "-i", str(pexels_mp4)]
-                broll_vf = "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,fps=24,eq=contrast=1.08:saturation=0.88:brightness=-0.04,format=yuv420p,setsar=1,settb=AVTB"
+                broll_vf = "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,fps=24,eq=contrast=1.10:saturation=0.84:brightness=-0.04,unsharp=5:5:0.45:5:5:0.0,format=yuv420p,setsar=1,settb=AVTB"
             else:
                 broll_in = ["-loop", "1", "-framerate", "24", "-t", f"{b_dur:.2f}", "-i", str(photo_jpg)]
-                broll_vf = f"{_zoom_filter(frames_a if broll_first else frames_b, zoom_in=(idx % 4 < 2))},format=yuv420p,setsar=1,settb=AVTB"
+                broll_vf = f"{_zoom_filter(frames_a if broll_first else frames_b, zoom_in=(idx % 4 < 2))},eq=contrast=1.10:saturation=0.82:brightness=-0.05,unsharp=5:5:0.45:5:5:0.0,format=yuv420p,setsar=1,settb=AVTB"
 
             anim_in = [
                 "-loop", "1", "-framerate", "24", "-t", f"{anim_dur:.2f}", "-i", str(visual_base_png),
@@ -1353,12 +1420,13 @@ class LongFormEngine:
                 "[4:v]scale=1280:720,fps=24,format=yuv420p,setsar=1,settb=AVTB[v_b];"
                 "[5:v]scale=1280:720,fps=24,format=yuv420p,setsar=1,settb=AVTB[v_f];"
             )
+            off1 = round(dur_a - cut_xf, 2)
             if broll_first:
                 fc = (
                     f"[0:v]{broll_vf},trim=duration={dur_a:.2f},setpts=PTS-STARTPTS[va];"
                     f"{anim_fc}"
                     f"[v_b][v_f]xfade=transition={trans}:duration={xf_dur:.2f}:offset=0.25,trim=duration={dur_b:.2f},setpts=PTS-STARTPTS,settb=AVTB[vb];"
-                    f"[va][vb]concat=n=2:v=1:a=0,subtitles='{srt_esc}':force_style='{sub_style}'[v];"
+                    f"[va][vb]xfade=transition={cut_trans}:duration={cut_xf:.2f}:offset={off1:.2f},{fx_finish}[v];"
                     f"{audio_filter}"
                 )
             else:
@@ -1366,7 +1434,7 @@ class LongFormEngine:
                     f"{anim_fc}"
                     f"[v_b][v_f]xfade=transition={trans}:duration={xf_dur:.2f}:offset=0.25,trim=duration={dur_a:.2f},setpts=PTS-STARTPTS,settb=AVTB[va];"
                     f"[0:v]{broll_vf},trim=duration={dur_b:.2f},setpts=PTS-STARTPTS[vb];"
-                    f"[va][vb]concat=n=2:v=1:a=0,subtitles='{srt_esc}':force_style='{sub_style}'[v];"
+                    f"[va][vb]xfade=transition={cut_trans}:duration={cut_xf:.2f}:offset={off1:.2f},{fx_finish}[v];"
                     f"{audio_filter}"
                 )
             cmd = (
@@ -1386,7 +1454,7 @@ class LongFormEngine:
             fc = (
                 "[0:v]scale=1280:720,fps=24,format=yuv420p,setsar=1,settb=AVTB[v_b];"
                 "[4:v]scale=1280:720,fps=24,format=yuv420p,setsar=1,settb=AVTB[v_f];"
-                f"[v_b][v_f]xfade=transition={trans}:duration={xf_dur:.2f}:offset=0.25,trim=duration={dur:.2f},setpts=PTS-STARTPTS,subtitles='{srt_esc}':force_style='{sub_style}'[v];"
+                f"[v_b][v_f]xfade=transition={trans}:duration={xf_dur:.2f}:offset=0.25,trim=duration={dur:.2f},setpts=PTS-STARTPTS,{fx_finish}[v];"
                 f"{audio_filter}"
             )
             cmd = [
