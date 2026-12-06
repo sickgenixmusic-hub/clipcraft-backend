@@ -937,23 +937,9 @@ class LongFormEngine:
                     top = max(0, (nh - H) // 2)
                     im = im.crop((left, top, left + W, top + H))
 
-                    # Subtle dark documentary grade + lower-third branded chapter pill
-                    dark_wash = Image.new("RGBA", (W, H), (5, 9, 16, 98))
+                    # Subtle dark documentary film wash (keep clean theatrical frame without edge-clipped pills)
+                    dark_wash = Image.new("RGBA", (W, H), (5, 9, 16, 86))
                     base_rgba = Image.alpha_composite(im.convert("RGBA"), dark_wash)
-                    draw = ImageDraw.Draw(base_rgba, "RGBA")
-                    draw.rectangle([0, H - 165, W, H], fill=(5, 8, 15, 185))
-                    f_ch = _load_font(20, bold=True)
-                    f_st = _load_font(22, bold=True)
-                    tag = f"{brand_name.upper()}  //  {chapter.upper()[:28]}"
-                    tb = draw.textbbox((0, 0), tag, font=f_ch)
-                    draw.rounded_rectangle([42, 54, 42 + (tb[2] - tb[0]) + 36, 96], radius=10, fill=(8, 12, 22, 210), outline=(56, 189, 248, 195), width=2)
-                    draw.text((60, 64), tag, font=f_ch, fill=(56, 189, 248))
-                    if stat_badge:
-                        st_txt = stat_badge.upper()[:26]
-                        sb = draw.textbbox((0, 0), st_txt, font=f_st)
-                        sw = (sb[2] - sb[0]) + 36
-                        draw.rounded_rectangle([W - sw - 42, 54, W - 42, 98], radius=10, fill=(244, 63, 94, 230))
-                        draw.text((W - sw - 24, 65), st_txt, font=f_st, fill=(255, 255, 255))
                     base_rgba.convert("RGB").save(out_jpg, "JPEG", quality=92)
                     seen_urls.add(img_url)
                     return True
@@ -1293,9 +1279,9 @@ class LongFormEngine:
         dur = max(2.0, duration)
         srt_esc = str(srt_path).replace("\\", "/").replace(":", "\\:")
         sub_style = (
-            "FontName=DejaVu Sans,FontSize=20,Bold=1,"
+            "FontName=DejaVu Sans,FontSize=18,Bold=1,"
             "PrimaryColour=&H00F8FAFC,OutlineColour=&H00050810,BackColour=&H96000000,"
-            "BorderStyle=1,Outline=2.6,Shadow=1.6,MarginV=68"
+            "BorderStyle=1,Outline=2.4,Shadow=1.4,MarginV=30"
         )
 
         def _zoom_filter(frames: int, zoom_in: bool) -> str:
