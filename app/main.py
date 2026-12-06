@@ -62,6 +62,7 @@ from app.auto_edit import (
 )
 from app.social_publisher import SocialPublisher
 from app.autopilot import AutopilotEngine
+from app.music_visuals import detect_music_emotion, render_music_visual_short
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -4524,13 +4525,10 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
         max_sec = 0 if parsed_manual_ranges else int(request.max_clip_seconds or 0)
 
         is_music_track = bool(
-            request.mood_auto
-            and (
-                not request.auto_silence_cut
-                or any(
-                    k in (yt_title or "").lower()
-                    for k in ("music", "mashup", "chillout", "lofi", "lo-fi", "remix", "song", "beats", "jukebox", "mix ")
-                )
+            (not request.auto_silence_cut)
+            or any(
+                k in (yt_title or "").lower()
+                for k in ("music", "mashup", "chillout", "lofi", "lo-fi", "remix", "song", "beats", "jukebox", "mix ")
             )
         )
         if is_music_track and not yt_heatmap and not audio_peaks and source.is_file() and duration > 20.0:
@@ -4947,6 +4945,67 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
             h["face_detected"] = has_face
             h["face_cx"] = cx
             h["face_cy"] = cy
+
+            # MUSIC VISUAL MODE: Extract ONLY song audio + match emotion via Pexels/Pixabay B-roll or 2D/3D animation!
+            if is_music_track and eff_framing != "split":
+                music_mood = detect_music_emotion(yt_title or hook_text, caption)
+                mood_colors = {"sad": "#60A5FA", "romantic": "#FB7185", "lofi": "#A78BFA", "hype": "#FACC15"}
+                music_ass_ok = make_karaoke_ass(
+                    clip_transcript,
+                    sub_start,
+                    sub_end,
+                    ass_file,
+                    caption_font="Poppins" if music_mood in ("sad", "romantic") else "Arial Black",
+                    caption_style="Viral Shorts",
+                    caption_color=mood_colors.get(music_mood, "#A78BFA"),
+                    caption_animation="pop",
+                    hook_title=None,
+                    caption_position="bottom",
+                    watermark_text=request.watermark_text or "@clipraag_ai",
+                    caption_size=request.caption_size,
+                    caption_uppercase=True,
+                    caption_italic=True,
+                    caption_pill=False,
+                    watermark_top_center=True,
+                    max_words_per_group=2,
+                    custom_margin_v=175,
+                )
+                try:
+                    mv_enc = get_fast_video_encoder(threads=threads_per_job, quality="high")
+                    used_mood, used_mode = render_music_visual_short(
+                        source_media=render_source,
+                        seek_start=seek_start,
+                        duration=clip_duration,
+                        title=yt_title or hook_text or "",
+                        lyrics_text=caption,
+                        ass_file=ass_file if music_ass_ok else None,
+                        out_mp4=final,
+                        work_dir=job_dir / f"music_vis_{index}",
+                        db_path=PLAN_DB,
+                        width=render_w,
+                        height=render_h,
+                        encoder_args=mv_enc,
+                    )
+                    probe(final)
+                    _link_slice_to_raw(slice_file, raw)
+                    return {
+                        "number": index,
+                        "clip_index": index,
+                        "start": start,
+                        "end": end,
+                        "duration": round(clip_duration, 2),
+                        "caption": caption,
+                        "file": str(final),
+                        "download_url": f"/api/jobs/{job_id}/clips/{index}",
+                        "resolution": f"{render_w}x{render_h}",
+                        "virality_score": h.get("virality_score", 95),
+                        "hook_title": hook_text or h.get("hook_title", ""),
+                        "music_emotion": used_mood,
+                        "music_visual_mode": used_mode,
+                        "seo": metadata(caption, index),
+                    }
+                except Exception as mv_exc:
+                    log.warning("Music visual replacement fallback to standard clip %s: %s", index, mv_exc)
 
             # TURBO MODE: Fast HD encode (1080x1920 Full HD or 720p compact) WITH captions, smart face track & 9:16 framing
             if is_turbo:
