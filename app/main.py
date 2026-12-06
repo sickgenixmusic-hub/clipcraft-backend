@@ -5841,6 +5841,71 @@ def _pick_pil_font(candidates: list[str], size: int):
     return ImageFont.load_default()
 
 
+def _pick_contextual_emoji(text: str) -> str:
+    low = (text or "").lower()
+    if any(k in low for k in ("fail", "win", "success", "mindset", "discipline", "people", "trust", "respect", "lesson")):
+        return "💯"
+    if any(k in low for k in ("money", "paid", "pay", "billion", "million", "dollar", "rich", "salary", "business", "cost")):
+        return "💰"
+    if any(k in low for k in ("secret", "hidden", "shock", "crazy", "never", "mistake", "bug", "glitch", "wtf")):
+        return "🤯"
+    if any(k in low for k in ("music", "song", "mashup", "lofi", "remix", "beat")):
+        return "🎧"
+    if any(k in low for k in ("podcast", "interview", "asked", "question", "truth")):
+        return "🎙️"
+    return "🔥"
+
+
+def _draw_inline_emoji(
+    img,
+    draw,
+    emoji_char: str,
+    x: float,
+    y: float,
+    size: int,
+) -> None:
+    """Render crisp color emoji via system emoji font or custom vector fallback (never □)."""
+    from PIL import ImageFont
+    emoji_fonts = [
+        r"C:\Windows\Fonts\seguiemj.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    ]
+    for fp in emoji_fonts:
+        if os.path.isfile(fp):
+            try:
+                f_em = ImageFont.truetype(fp, size=max(16, size))
+                draw.text((x, y), emoji_char, font=f_em, embedded_color=True)
+                return
+            except Exception:
+                try:
+                    f_em = ImageFont.truetype(fp, size=109)
+                    draw.text((x, y), emoji_char, font=f_em, embedded_color=True)
+                    return
+                except Exception:
+                    continue
+    # Vector fallback (clean on headless Linux even without NotoColorEmoji)
+    cx, cy = x + size * 0.5, y + size * 0.5
+    if emoji_char == "💯":
+        f_100 = _pick_pil_font([r"C:\Windows\Fonts\segoeuib.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"], max(14, round(size * 0.58)))
+        draw.text((x + size * 0.04, y + size * 0.05), "100", font=f_100, fill=(239, 68, 68, 255))
+        draw.line([(x + size * 0.06, y + size * 0.72), (x + size * 0.96, y + size * 0.66)], fill=(239, 68, 68, 255), width=max(2, round(size * 0.09)))
+        draw.line([(x + size * 0.08, y + size * 0.86), (x + size * 0.94, y + size * 0.80)], fill=(239, 68, 68, 255), width=max(2, round(size * 0.09)))
+    else:
+        # Crisp glowing accent flame/bolt badge
+        draw.polygon(
+            [
+                (cx + size * 0.08, y + size * 0.06),
+                (cx - size * 0.28, cy + size * 0.06),
+                (cx + size * 0.02, cy + size * 0.06),
+                (cx - size * 0.12, y + size * 0.94),
+                (cx + size * 0.30, cy - size * 0.04),
+                (cx + size * 0.02, cy - size * 0.04),
+            ],
+            fill=(251, 146, 60, 255),
+        )
+
+
 def _build_viral_template_overlay_png(
     width: int,
     height: int,
@@ -5904,27 +5969,38 @@ def _build_viral_template_overlay_png(
         draw.rectangle([0, 0, width, top_band_end], fill=(0, 0, 0, 255))
         draw.rectangle([0, bot_band_start, width, height], fill=(0, 0, 0, 255))
         if clean_hook:
+            em_match = re.search(r"([\U0001F300-\U0001FAFF\u2600-\u27BF]+)\s*$", clean_hook)
+            hook_emoji = em_match.group(1)[:2] if em_match else _pick_contextual_emoji(clean_hook)
+            hook_body = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]+", "", clean_hook).strip() or clean_hook
+
             f_hook = _pick_pil_font(sans_bold, max(22, round(38 * scale_f)))
-            hook_lines = wrap(clean_hook, width=30)[:2]
-            while hook_lines and max(draw.textlength(ln, font=f_hook) for ln in hook_lines) > width * 0.90:
+            hook_lines = wrap(hook_body, width=30)[:2]
+            while hook_lines and max(draw.textlength(ln, font=f_hook) for ln in hook_lines) > width * 0.88:
                 cur_sz = getattr(f_hook, "size", 36)
                 if cur_sz <= 20:
                     break
                 f_hook = _pick_pil_font(sans_bold, cur_sz - 3)
             # If 2 lines still truncated a 3rd line, wrap wider so punch word isn't dropped
-            if len(wrap(clean_hook, width=30)) > 2:
-                hook_lines = wrap(clean_hook, width=36)[:2]
-                while hook_lines and max(draw.textlength(ln, font=f_hook) for ln in hook_lines) > width * 0.92:
+            if len(wrap(hook_body, width=30)) > 2:
+                hook_lines = wrap(hook_body, width=36)[:2]
+                while hook_lines and max(draw.textlength(ln, font=f_hook) for ln in hook_lines) > width * 0.88:
                     cur_sz = getattr(f_hook, "size", 32)
                     if cur_sz <= 18:
                         break
                     f_hook = _pick_pil_font(sans_bold, cur_sz - 3)
             line_h = round(46 * scale_f)
+            em_sz = round(getattr(f_hook, "size", 34) * 1.05)
             start_y = top_band_end - round(22 * scale_f) - len(hook_lines) * line_h
             for li, line in enumerate(hook_lines):
+                is_last = li == len(hook_lines) - 1
                 w_ln = draw.textlength(line, font=f_hook)
-                col = (250, 204, 21, 255) if (li == len(hook_lines) - 1 and len(hook_lines) > 1) else (255, 255, 255, 255)
-                draw.text(((width - w_ln) / 2, start_y + li * line_h), line, font=f_hook, fill=col)
+                total_w = w_ln + (em_sz * 1.15 if is_last else 0)
+                tx = (width - total_w) / 2
+                ty = start_y + li * line_h
+                col = (250, 204, 21, 255) if (is_last and len(hook_lines) > 1) else (255, 255, 255, 255)
+                draw.text((tx, ty), line, font=f_hook, fill=col)
+                if is_last and hook_emoji:
+                    _draw_inline_emoji(img, draw, hook_emoji, tx + w_ln + round(8 * scale_f), ty - round(2 * scale_f), em_sz)
         f_wm = _pick_pil_font(sans_bold, max(14, round(20 * scale_f)))
         wm_up = clean_handle.upper()
         w_wm = draw.textlength(wm_up, font=f_wm)

@@ -733,18 +733,28 @@ class AutopilotEngine:
                     kw in title_and_ch
                     for kw in ("music", "mashup", "chillout", "lofi", "lo-fi", "remix", "song", "beats", "mix ")
                 )
-                clean_music_title = f"{raw_source_title[:72].strip()} (Part {clip_no}) #Shorts"
-                clip_title = (
-                    clean_music_title
-                    if is_music_mode
-                    else (
-                        clip.get("title")
-                        or yt_seo.get("title")
-                        or clip.get("hook_title")
-                        or raw_source_title
-                        or f"Viral Clip #{clip_no}"
-                    )
+                clean_music_title = f"🎧 {raw_source_title[:68].strip()} (Part {clip_no}) #Shorts"
+                raw_spoken_title = (
+                    clip.get("title")
+                    or yt_seo.get("title")
+                    or clip.get("hook_title")
+                    or raw_source_title
+                    or f"Viral Clip #{clip_no}"
                 ).strip()
+                if not is_music_mode and not re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", raw_spoken_title):
+                    low_t = raw_spoken_title.lower()
+                    em = (
+                        "💯" if any(k in low_t for k in ("fail", "win", "success", "mindset", "trust", "respect"))
+                        else "💰" if any(k in low_t for k in ("money", "paid", "pay", "billion", "million", "rich", "salary"))
+                        else "🤯" if any(k in low_t for k in ("secret", "hidden", "shock", "crazy", "never"))
+                        else "🎙️" if any(k in low_t for k in ("podcast", "interview", "asked", "truth"))
+                        else "🔥"
+                    )
+                    if "#shorts" in low_t:
+                        raw_spoken_title = re.sub(r"\s*#shorts\b", f" {em} #Shorts", raw_spoken_title, flags=re.I)
+                    else:
+                        raw_spoken_title = f"{raw_spoken_title[:88].strip()} {em}"
+                clip_title = (clean_music_title if is_music_mode else raw_spoken_title).strip()
                 if is_music_mode:
                     base_desc = (
                         yt_seo.get("description")

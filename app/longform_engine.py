@@ -1794,10 +1794,10 @@ class LongFormEngine:
         handle_slug = re.sub(r"\s+", "_", cfg["brand_name"].strip()) or "The_BitLore"
         watch_link = yt_url or f"https://www.youtube.com/@{handle_slug}"
         short_desc = (
-            f"Watch the Full Investigation: {watch_link}\n\n"
-            f"{sb.get('description') or run['video_title']}\n\n"
-            f"Subscribe to @{handle_slug} for daily tech & business mysteries.\n"
-            f"{cfg['promo_cta']}"
+            f"🎬 Watch the Full Investigation: {watch_link}\n\n"
+            f"🔍 {sb.get('description') or run['video_title']}\n\n"
+            f"🔔 Subscribe to @{handle_slug} for daily tech & business mysteries.\n"
+            f"⚡ {cfg['promo_cta']}"
         ).strip()
         if teaser_job:
             targets_to_schedule: list[tuple[int, str, str]] = [
@@ -1819,7 +1819,7 @@ class LongFormEngine:
                         job_id=teaser_job,
                         clip_number=c_no,
                         platforms=["youtube"],
-                        title=f"{run['video_title'][:68]} (Part {c_no}) #Shorts",
+                        title=f"{run['video_title'][:65]} (Part {c_no}) 🤯 #Shorts",
                         description=short_desc,
                         tags=["shorts", cfg["brand_name"].lower(), "techmystery", "documentary", "business"],
                         hashtags="#Shorts #Tech #Documentary",
