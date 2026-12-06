@@ -277,7 +277,7 @@ class VideoRequest(BaseModel):
     caption_size: Literal["small", "medium", "large", "xlarge"] = "medium"
     caption_uppercase: bool = True
     caption_offset_sec: float = Field(default=0.0, ge=-1.5, le=1.5)
-    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook"] = "none"
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema"] = "none"
     ultra_quality: bool = False
     auto_silence_cut: bool = False
     voice_boost: bool = False
@@ -608,6 +608,7 @@ def make_karaoke_ass(
     watermark_top_center: bool = False,
     max_words_per_group: int = 3,
     custom_margin_v: int | None = None,
+    editorial_duo: bool = False,
 ) -> bool:
     """Build timed ASS captions with enlarged fonts, solid drop shadows, and progressive word-synced typing."""
     shift = max(-1.5, min(1.5, float(caption_offset_sec or 0.0)))
@@ -752,8 +753,10 @@ def make_karaoke_ass(
         else f"Style: Watermark,{font},26,&H40FFFFFF,&H00FFFFFF,&H00000000,&H85000000,-1,0,0,0,100,100,0,0,1,2.5,1,9,24,24,28,1"
     )
     k_bold = 0 if caption_style == "Minimal Style" else -1
-    k_outline = 1.6 if caption_style == "Minimal Style" else 9.0
-    k_shadow = 3.2 if caption_style == "Minimal Style" else 4.0
+    k_outline = 1.6 if caption_style == "Minimal Style" else (2.5 if editorial_duo else 9.0)
+    k_shadow = 3.2 if caption_style == "Minimal Style" else (4.5 if editorial_duo else 4.0)
+    serif_font = "DejaVu Serif" if has_indic is False else font
+    ed_size = max(40, round(font_size * 0.72))
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {play_w}
@@ -764,6 +767,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Karaoke,{font},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&HB0000000,{k_bold},0,0,0,100,100,1.5,0,1,{k_outline},{k_shadow},{alignment},36,36,{margin_v},1
+Style: EditorialSerif,{serif_font},{ed_size},&H0015CCFA,&H00FFFFFF,&H00000000,&HB0000000,0,-1,0,0,100,100,1.0,0,1,2.2,4.0,{alignment},36,36,{margin_v},1
 {hook_style_line}
 {wm_style}
 
@@ -813,9 +817,25 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Karaoke,,0,0,0,,{base_tag}{animation}{ass_escape(text.upper() if caption_uppercase else text)}"
         for start, end, text in segments
     ]
-    for group in groups:
+    for gi, group in enumerate(groups):
         group_start = group[0][0]
         group_end = max(w[1] for w in group)
+        if editorial_duo:
+            # Stacked multi-font editorial captions: Bold Condensed ALL-CAPS Sans + Italic Serif Yellow/Red accents (7OFk-OdkAWo)
+            top_txt = ass_escape(group[0][2].upper())
+            rest_words = [ass_escape(w[2]) for w in group[1:]]
+            accent_c = "&H0015CCFA&" if (gi % 3 != 2) else "&H004444EF&"
+            top_c = "&H00FFFFFF&" if (gi % 4 != 3) else "&H008CE6F0&"
+            if rest_words:
+                bot_txt = " ".join(rest_words)
+                stacked = (
+                    f"{{\\fad(90,60)\\1c{top_c}}}{top_txt}\\N"
+                    f"{{\\fn{serif_font}\\fs{ed_size}\\b0\\i1\\1c{accent_c}}}{bot_txt}"
+                )
+            else:
+                stacked = f"{{\\fad(90,60)\\1c{accent_c}}}{top_txt}"
+            events.append(f"Dialogue: 0,{ass_time(group_start)},{ass_time(group_end)},Karaoke,,0,0,0,,{stacked}")
+            continue
         if caption_style == "Minimal Style":
             phrase = " ".join(ass_escape(w[2].upper() if caption_uppercase else w[2]) for w in group)
             pos_only = f"{{{pos_override_tag}}}" if pos_override_tag else ""
@@ -936,8 +956,8 @@ def _autopilot_enqueue_job(cfg: dict) -> str:
     """Enqueue an automated background render job under the owner identity."""
     job_id = uuid.uuid4().hex
     owner_user = {"sub": "admin_key", "email": _owner_email(), "name": "Autopilot", "role": "owner"}
-    tpl = cfg.get("viral_template") if cfg.get("viral_template") in ("none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook") else "clipx_hd"
-    is_clean_viral = tpl in ("clipx_hd", "viral_hook")
+    tpl = cfg.get("viral_template") if cfg.get("viral_template") in ("none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema") else "rounded_cinema"
+    is_clean_viral = tpl in ("clipx_hd", "viral_hook", "rounded_cinema")
     req = VideoRequest(
         url=str(cfg.get("url") or "").strip(),
         framing="smart",
@@ -2123,7 +2143,7 @@ class AutopilotSettingsUpdate(BaseModel):
 class AutopilotChannelCreate(BaseModel):
     channel_input: str = Field(min_length=2, max_length=240)
     channel_name: str = Field(default="", max_length=80)
-    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook"] = "clipx_hd"
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema"] = "rounded_cinema"
     ultra_quality: bool = True
     auto_silence_cut: bool = True
     voice_boost: bool = True
@@ -2469,7 +2489,7 @@ def process_upload(
     split_ratio: float = Form(0.50),
     processing_mode: str = Form("auto"),
     cinematic: bool = Form(False),
-    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook"] = Form("none"),
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema"] = Form("none"),
     ultra_quality: bool = Form(False),
     auto_silence_cut: bool = Form(False),
     voice_boost: bool = Form(False),
@@ -4891,33 +4911,35 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
 
             is_clipx = request.viral_template == "clipx_hd"
             is_viral_hook = request.viral_template == "viral_hook"
-            mood_cfg = _resolve_mood_profile(yt_title or hook_text, caption) if (request.mood_auto and not is_clipx and not is_viral_hook) else None
-            eff_caption_font = "Arial Black" if is_clipx else (mood_cfg["caption_font"] if mood_cfg else request.caption_font)
-            eff_caption_style = "Viral Shorts" if is_clipx else (mood_cfg["caption_style"] if mood_cfg else request.caption_style)
-            eff_caption_color = "#22C55E" if is_clipx else (mood_cfg["caption_color"] if mood_cfg else request.caption_color)
-            eff_caption_anim = "pop" if is_clipx else (mood_cfg["caption_animation"] if mood_cfg else request.caption_animation)
-            eff_caption_italic = True if is_clipx else (mood_cfg["caption_italic"] if mood_cfg else None)
-            eff_rhythm_zoom = True if is_clipx else (mood_cfg["rhythm_zoom"] if mood_cfg else request.rhythm_zoom)
+            is_rounded = request.viral_template == "rounded_cinema"
+            mood_cfg = _resolve_mood_profile(yt_title or hook_text, caption) if (request.mood_auto and not is_clipx and not is_viral_hook and not is_rounded) else None
+            eff_caption_font = "DejaVu Sans" if is_rounded else ("Arial Black" if is_clipx else (mood_cfg["caption_font"] if mood_cfg else request.caption_font))
+            eff_caption_style = "Viral Shorts" if (is_clipx or is_rounded) else (mood_cfg["caption_style"] if mood_cfg else request.caption_style)
+            eff_caption_color = "#FACC15" if is_rounded else ("#22C55E" if is_clipx else (mood_cfg["caption_color"] if mood_cfg else request.caption_color))
+            eff_caption_anim = "none" if is_rounded else ("pop" if is_clipx else (mood_cfg["caption_animation"] if mood_cfg else request.caption_animation))
+            eff_caption_italic = False if is_rounded else (True if is_clipx else (mood_cfg["caption_italic"] if mood_cfg else None))
+            eff_rhythm_zoom = True if (is_clipx or is_rounded) else (mood_cfg["rhythm_zoom"] if mood_cfg else request.rhythm_zoom)
             eff_bar_color = mood_cfg["bar_color"] if mood_cfg else None
             eff_accent_rgb = mood_cfg["accent_rgb"] if mood_cfg else (250, 204, 21)
-            eff_grade_vf = _HD_CLIPX_VF if (is_clipx or is_viral_hook) else (mood_cfg["vf"] if mood_cfg else (_ULTRA_SILK_VF if request.ultra_quality else ""))
+            eff_grade_vf = _HD_CLIPX_VF if (is_clipx or is_viral_hook or is_rounded) else (mood_cfg["vf"] if mood_cfg else (_ULTRA_SILK_VF if request.ultra_quality else ""))
             eff_framing = (
                 "fit"
                 if (framing != "split" and (is_clipx or is_viral_hook or (mood_cfg and mood_cfg["prefer_blur_fit"])))
-                else framing
+                else ("smart" if (is_rounded and framing != "split") else framing)
             )
-            eff_blur_fit = eff_framing == "fit" and not is_viral_hook and (bool(mood_cfg) or request.viral_template != "none")
-            eff_voice_boost = True if (is_clipx or is_viral_hook) else (request.voice_boost if request.mood_auto else (request.voice_boost or request.ultra_quality))
+            eff_blur_fit = eff_framing == "fit" and not is_viral_hook and not is_rounded and (bool(mood_cfg) or request.viral_template != "none")
+            eff_voice_boost = True if (is_clipx or is_viral_hook or is_rounded) else (request.voice_boost if request.mood_auto else (request.voice_boost or request.ultra_quality))
             eff_fg_ratio = 0.84 if is_clipx else 0.72
-            eff_scale_flags = "lanczos+accurate_rnd+full_chroma_int" if (is_clipx or is_viral_hook or request.ultra_quality) else "bicubic"
-            eff_show_progress = False if (is_clipx or is_viral_hook) else bool(request.progress_bar or request.viral_template != "none")
-            eff_caption_pill = False if (is_clipx or is_viral_hook) else request.caption_pill
+            eff_scale_flags = "lanczos+accurate_rnd+full_chroma_int" if (is_clipx or is_viral_hook or is_rounded or request.ultra_quality) else "bicubic"
+            eff_show_progress = False if (is_clipx or is_viral_hook or is_rounded) else bool(request.progress_bar or request.viral_template != "none")
+            eff_caption_pill = False if (is_clipx or is_viral_hook or is_rounded) else request.caption_pill
             eff_wm_top_center = is_clipx
-            eff_max_words = 2 if is_clipx else 3
-            eff_margin_v = 175 if is_clipx else (245 if is_viral_hook else None)
+            eff_max_words = 2 if (is_clipx or is_rounded) else 3
+            eff_margin_v = 300 if is_rounded else (175 if is_clipx else (245 if is_viral_hook else None))
+            eff_editorial_duo = is_rounded
 
             tpl_png_path = None
-            if request.viral_template in ("pro_cinema", "glass_tweet", "viral_hook"):
+            if request.viral_template in ("pro_cinema", "glass_tweet", "viral_hook", "rounded_cinema"):
                 clean_src_hdr = re.sub(r"\s*[-|]\s*(?:Atronix|Choursh).*$", "", (yt_title or "").strip(), flags=re.I)
                 overlay_hook = (
                     (f"{clean_src_hdr[:42].strip()} • Part {index}" if is_music_track and clean_src_hdr else (effective_hook_title or hook_text))
@@ -5032,6 +5054,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                     watermark_top_center=eff_wm_top_center,
                     max_words_per_group=eff_max_words,
                     custom_margin_v=eff_margin_v,
+                    editorial_duo=eff_editorial_duo,
                 )
                 turbo_post_parts: list[str] = []
                 if has_captions:
@@ -5099,7 +5122,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
 
                 fast_encoder = get_fast_video_encoder(
                     threads=threads_per_job,
-                    quality="high" if (request.ultra_quality or is_clipx or is_viral_hook) else request.quality,
+                    quality="high" if (request.ultra_quality or is_clipx or is_viral_hook or is_rounded) else request.quality,
                 )
                 turbo_audio = (
                     ["-af", _VOICE_BOOST_AF, "-c:a", "aac", "-b:a", "192k"]
@@ -5162,6 +5185,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                 watermark_top_center=eff_wm_top_center,
                 max_words_per_group=eff_max_words,
                 custom_margin_v=eff_margin_v,
+                editorial_duo=eff_editorial_duo,
             )
 
             std_post_parts: list[str] = []
@@ -5262,7 +5286,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
 
             fast_encoder = get_fast_video_encoder(
                 threads=threads_per_job,
-                quality="high" if (request.ultra_quality or is_clipx or is_viral_hook) else request.quality,
+                quality="high" if (request.ultra_quality or is_clipx or is_viral_hook or is_rounded) else request.quality,
             )
             command(_build_ffmpeg_render_cmd(
                 seek_start,
@@ -5974,7 +5998,7 @@ def _build_viral_template_overlay_png(
     accent_rgb: tuple[int, int, int] = (250, 204, 21),
 ) -> Path | None:
     """Build transparent RGBA cinema/tweet overlay PNG sized cleanly to (width x height) for any aspect ratio."""
-    if template_name not in ("pro_cinema", "glass_tweet", "viral_hook") or out_path is None:
+    if template_name not in ("pro_cinema", "glass_tweet", "viral_hook", "rounded_cinema") or out_path is None:
         return None
     from PIL import Image, ImageDraw
 
@@ -6019,7 +6043,38 @@ def _build_viral_template_overlay_png(
     if not clean_handle.startswith("@"):
         clean_handle = f"@{clean_handle}"
 
-    if template_name == "viral_hook":
+    if template_name == "rounded_cinema":
+        # 7OFk-OdkAWo (9.7M views): Pure black 9:16 outer frame with centered rounded-corner portrait window + wide-tracked green/white watermark
+        from PIL import ImageChops
+        card_w = round(width * 0.92 / 2) * 2
+        card_h = round(height * 0.70 / 2) * 2
+        x0 = (width - card_w) // 2
+        y0 = round(height * 0.145)
+        rad = round(38 * scale_f)
+        img = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+        hole = Image.new("L", (width, height), 255)
+        hdraw = ImageDraw.Draw(hole)
+        hdraw.rounded_rectangle([x0, y0, x0 + card_w, y0 + card_h], radius=rad, fill=0)
+        img.putalpha(hole)
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([x0, y0, x0 + card_w, y0 + card_h], radius=rad, outline=(255, 255, 255, 24), width=max(1, round(2 * scale_f)))
+
+        # Wide-tracked bottom watermark inside rounded window (first & last token in emerald green, center in white)
+        raw_wm = re.sub(r"[^A-Za-z0-9]", "", clean_handle.lstrip("@")).upper() or "CLIPRAAG"
+        spaced = " ".join(list(raw_wm[:16]))
+        f_wm = _pick_pil_font(sans_bold, max(12, round(15 * scale_f)))
+        wm_w = draw.textlength(spaced, font=f_wm)
+        wx = (width - wm_w) / 2
+        wy = y0 + card_h - round(34 * scale_f)
+        chars = spaced.split(" ")
+        cur_x = wx
+        adv_space = draw.textlength(" ", font=f_wm)
+        for ci, ch in enumerate(chars):
+            col = (74, 222, 128, 240) if (ci == 0 or ci >= len(chars) - 3) else (248, 250, 252, 235)
+            draw.text((cur_x + 1, wy + 1), ch, font=f_wm, fill=(0, 0, 0, 210))
+            draw.text((cur_x, wy), ch, font=f_wm, fill=col)
+            cur_x += draw.textlength(ch, font=f_wm) + adv_space
+    elif template_name == "viral_hook":
         # Clean black letterbox framing + 2-line white/yellow bold display hook directly above center video + subtle bottom watermark
         from textwrap import wrap
         top_band_end = round(height * 0.30)
@@ -6148,7 +6203,7 @@ def _build_viral_template_overlay_png(
 class EditRequest(BaseModel):
     background: Literal["black", "white", "blur"] = "black"
     visual_effect: Literal["original", "lofi", "sad", "romantic", "mono", "vivid", "ultra_silk"] = "original"
-    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook"] = "none"
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema"] = "none"
     auto_silence_cut: bool = False
     progress_bar: bool = False
     voice_boost: bool = False
@@ -6349,7 +6404,7 @@ def edit_clip(
     callout_png: Path | None = None
     try:
         title = " ".join(request.top_title.split())
-        if request.viral_template in ("pro_cinema", "glass_tweet", "viral_hook"):
+        if request.viral_template in ("pro_cinema", "glass_tweet", "viral_hook", "rounded_cinema"):
             template_png = _build_viral_template_overlay_png(
                 width, height, request.viral_template, hook_text=title, out_path=template_overlay_file,
             )
@@ -7008,7 +7063,7 @@ _REQ_ALLOWED_ENUMS = {
     "video_fit": {"contain", "cover", "split"},
     "background": {"blur", "black", "white"},
     "visual_effect": {"original", "lofi", "sad", "romantic", "mono", "vivid", "ultra_silk"},
-    "viral_template": {"none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook"},
+    "viral_template": {"none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema"},
     "title_style": {"light", "dark"},
     "quality": {"standard", "high", "compact"},
     "logo_position": {"top-right", "top-left", "top-center", "bottom-right", "bottom-left", "bottom-center", "custom"},
