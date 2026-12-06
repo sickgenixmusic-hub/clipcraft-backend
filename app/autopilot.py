@@ -555,7 +555,7 @@ class AutopilotEngine:
                 )
             raise
 
-    def _safe_youtube_schedule_dt(self, desired_dt: datetime, max_daily_uploads: int = 8) -> datetime:
+    def _safe_youtube_schedule_dt(self, desired_dt: datetime, max_daily_uploads: int = 10) -> datetime:
         """Advance scheduled date by 24h if a UTC day already hits the safe YouTube API quota limit."""
         if not self.social_publisher or not hasattr(self.social_publisher, "count_youtube_uploads_for_date"):
             return desired_dt
@@ -572,24 +572,29 @@ class AutopilotEngine:
         min_dt: datetime,
         settings: dict[str, Any],
         *,
+        dest_account_id: str = "",
         reserve_youtube: bool = False,
     ) -> datetime:
-        """Find the next open IST daily Short upload slot (default 3/day: 09:00, 14:00, 20:00 IST)."""
+        """Find the next open IST daily Short upload slot per destination channel (default 3/day/channel)."""
         ist_tz = timezone(timedelta(hours=5, minutes=30))
         shorts_per_day = max(1, min(5, int(settings.get("shorts_per_day") or 3)))
         slots = self._parse_short_slots_ist(settings.get("short_slots_ist"), shorts_per_day)
 
         day_clips: dict[str, set[tuple[str, int]]] = {}
         taken_utc: list[datetime] = []
+        dest_id = (dest_account_id or "").strip()
         try:
             with self._connect() as db:
                 rows = db.execute(
-                    """SELECT job_id, clip_number, scheduled_at
+                    """SELECT job_id, clip_number, scheduled_at, target_account_id
                        FROM scheduled_posts
                        WHERE created_by = 'autopilot'
                          AND status IN ('scheduled', 'publishing', 'published')"""
                 ).fetchall()
             for r in rows:
+                row_acc = str(r["target_account_id"] or "").strip()
+                if dest_id and row_acc and row_acc != dest_id:
+                    continue
                 dt = _parse_iso(r["scheduled_at"])
                 if not dt:
                     continue
@@ -613,7 +618,7 @@ class AutopilotEngine:
                 if any(abs((slot_utc - existing).total_seconds()) < 2700 for existing in taken_utc):
                     continue
                 if reserve_youtube and self.social_publisher and hasattr(self.social_publisher, "count_youtube_uploads_for_date"):
-                    if self.social_publisher.count_youtube_uploads_for_date(slot_utc.strftime("%Y-%m-%d")) >= 8:
+                    if self.social_publisher.count_youtube_uploads_for_date(slot_utc.strftime("%Y-%m-%d")) >= 10:
                         continue
                 return slot_utc
         return self._safe_youtube_schedule_dt(min_dt) if reserve_youtube else min_dt
@@ -768,9 +773,16 @@ class AutopilotEngine:
                         desc_parts.append(cta_line)
                     desc_parts.append("Turn long podcasts into viral Shorts automatically: https://clipcraft-ai-studio.pages.dev")
                 full_desc = "\n\n".join(desc_parts)
+                dest_yt = target_yt_id
+                if not dest_yt and yt_list:
+                    def_yt = next((c for c in yt_list if c.get("connected") and c.get("is_default")), None) or next(
+                        (c for c in yt_list if c.get("connected")), None
+                    )
+                    dest_yt = str((def_yt or {}).get("id") or "").strip()
                 sched_dt = self._next_short_slot_utc(
                     next_min_dt,
                     settings,
+                    dest_account_id=dest_yt or target_ig_id,
                     reserve_youtube=("youtube" in connected),
                 )
                 next_min_dt = sched_dt + timedelta(minutes=1)
