@@ -223,6 +223,10 @@ class AutopilotEngine:
             s_cols = {r["name"] for r in db.execute("PRAGMA table_info(autopilot_settings)").fetchall()}
             if "night_window_only" not in s_cols:
                 db.execute("ALTER TABLE autopilot_settings ADD COLUMN night_window_only INTEGER NOT NULL DEFAULT 1")
+            if "shorts_per_day" not in s_cols:
+                db.execute("ALTER TABLE autopilot_settings ADD COLUMN shorts_per_day INTEGER NOT NULL DEFAULT 3")
+            if "short_slots_ist" not in s_cols:
+                db.execute("ALTER TABLE autopilot_settings ADD COLUMN short_slots_ist TEXT NOT NULL DEFAULT '09:00,14:00,20:00'")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS autopilot_runs (
                     id TEXT PRIMARY KEY,
@@ -264,6 +268,37 @@ class AutopilotEngine:
             except Exception as exc:
                 log.warning("Autopilot tick error: %s", exc)
 
+    @staticmethod
+    def _parse_short_slots_ist(raw_slots: str | None, shorts_per_day: int = 3) -> list[tuple[int, int]]:
+        default_slots = [(9, 0), (14, 0), (20, 0)]
+        parsed: list[tuple[int, int]] = []
+        for token in str(raw_slots or "").split(","):
+            part = token.strip()
+            if not part:
+                continue
+            m = re.fullmatch(r"(\d{1,2})(?::(\d{1,2}))?", part)
+            if not m:
+                continue
+            hh = int(m.group(1))
+            mm = int(m.group(2) or 0)
+            if 0 <= hh <= 23 and 0 <= mm <= 59 and (hh, mm) not in parsed:
+                parsed.append((hh, mm))
+        slots = sorted(parsed) if parsed else list(default_slots)
+        cap = max(1, min(5, int(shorts_per_day or 3)))
+        if len(slots) >= cap:
+            return slots[:cap]
+        for fallback in [(9, 0), (12, 30), (16, 0), (19, 30), (21, 30)]:
+            if len(slots) >= cap:
+                break
+            if fallback not in slots:
+                slots.append(fallback)
+        return sorted(slots)[:cap]
+
+    @staticmethod
+    def _normalize_slots_str(raw_slots: str | None, shorts_per_day: int = 3) -> str:
+        slots = AutopilotEngine._parse_short_slots_ist(raw_slots, shorts_per_day)
+        return ",".join(f"{h:02d}:{m:02d}" for h, m in slots)
+
     def get_settings(self) -> dict[str, Any]:
         with self._connect() as db:
             row = db.execute("SELECT * FROM autopilot_settings WHERE id = 1").fetchone()
@@ -274,14 +309,22 @@ class AutopilotEngine:
                 "default_stagger_hours": 4,
                 "auto_traffic_cta": "Edited in 30s with @clipraag_ai — Free Shorts AI: https://clipcraft-ai-studio.pages.dev",
                 "last_tick_at": "",
+                "night_window_only": True,
+                "shorts_per_day": 3,
+                "short_slots_ist": "09:00,14:00,20:00",
             }
+        keys = set(row.keys())
+        shorts_per_day = max(1, min(5, int(row["shorts_per_day"] or 3))) if "shorts_per_day" in keys else 3
+        raw_slots = row["short_slots_ist"] if "short_slots_ist" in keys else "09:00,14:00,20:00"
         return {
             "enabled": bool(row["enabled"]),
             "poll_interval_minutes": int(row["poll_interval_minutes"] or 60),
             "default_stagger_hours": int(row["default_stagger_hours"] or 4),
             "auto_traffic_cta": row["auto_traffic_cta"] or "",
             "last_tick_at": row["last_tick_at"] or "",
-            "night_window_only": bool(row["night_window_only"]) if "night_window_only" in row.keys() else True,
+            "night_window_only": bool(row["night_window_only"]) if "night_window_only" in keys else True,
+            "shorts_per_day": shorts_per_day,
+            "short_slots_ist": self._normalize_slots_str(raw_slots, shorts_per_day),
         }
 
     def update_settings(
@@ -291,18 +334,26 @@ class AutopilotEngine:
         poll_interval_minutes: int | None = None,
         default_stagger_hours: int | None = None,
         auto_traffic_cta: str | None = None,
+        night_window_only: bool | None = None,
+        shorts_per_day: int | None = None,
+        short_slots_ist: str | None = None,
     ) -> dict[str, Any]:
         cur = self.get_settings()
         new_enabled = cur["enabled"] if enabled is None else bool(enabled)
         new_interval = max(15, min(1440, int(poll_interval_minutes or cur["poll_interval_minutes"])))
         new_stagger = max(1, min(48, int(default_stagger_hours or cur["default_stagger_hours"])))
         new_cta = cur["auto_traffic_cta"] if auto_traffic_cta is None else str(auto_traffic_cta).strip()[:300]
+        new_night = cur["night_window_only"] if night_window_only is None else bool(night_window_only)
+        new_spd = max(1, min(5, int(shorts_per_day or cur["shorts_per_day"])))
+        raw_slots = cur["short_slots_ist"] if short_slots_ist is None else short_slots_ist
+        new_slots = self._normalize_slots_str(raw_slots, new_spd)
         with self._connect() as db:
             db.execute(
                 """UPDATE autopilot_settings
-                   SET enabled = ?, poll_interval_minutes = ?, default_stagger_hours = ?, auto_traffic_cta = ?
+                   SET enabled = ?, poll_interval_minutes = ?, default_stagger_hours = ?,
+                       auto_traffic_cta = ?, night_window_only = ?, shorts_per_day = ?, short_slots_ist = ?
                    WHERE id = 1""",
-                (1 if new_enabled else 0, new_interval, new_stagger, new_cta),
+                (1 if new_enabled else 0, new_interval, new_stagger, new_cta, 1 if new_night else 0, new_spd, new_slots),
             )
         return self.get_settings()
 
@@ -504,7 +555,7 @@ class AutopilotEngine:
                 )
             raise
 
-    def _safe_youtube_schedule_dt(self, desired_dt: datetime, max_daily_uploads: int = 5) -> datetime:
+    def _safe_youtube_schedule_dt(self, desired_dt: datetime, max_daily_uploads: int = 8) -> datetime:
         """Advance scheduled date by 24h if a UTC day already hits the safe YouTube API quota limit."""
         if not self.social_publisher or not hasattr(self.social_publisher, "count_youtube_uploads_for_date"):
             return desired_dt
@@ -515,6 +566,57 @@ class AutopilotEngine:
                 return candidate
             candidate += timedelta(days=1)
         return candidate
+
+    def _next_short_slot_utc(
+        self,
+        min_dt: datetime,
+        settings: dict[str, Any],
+        *,
+        reserve_youtube: bool = False,
+    ) -> datetime:
+        """Find the next open IST daily Short upload slot (default 3/day: 09:00, 14:00, 20:00 IST)."""
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
+        shorts_per_day = max(1, min(5, int(settings.get("shorts_per_day") or 3)))
+        slots = self._parse_short_slots_ist(settings.get("short_slots_ist"), shorts_per_day)
+
+        day_clips: dict[str, set[tuple[str, int]]] = {}
+        taken_utc: list[datetime] = []
+        try:
+            with self._connect() as db:
+                rows = db.execute(
+                    """SELECT job_id, clip_number, scheduled_at
+                       FROM scheduled_posts
+                       WHERE created_by = 'autopilot'
+                         AND status IN ('scheduled', 'publishing', 'published')"""
+                ).fetchall()
+            for r in rows:
+                dt = _parse_iso(r["scheduled_at"])
+                if not dt:
+                    continue
+                taken_utc.append(dt)
+                day_key = dt.astimezone(ist_tz).strftime("%Y-%m-%d")
+                day_clips.setdefault(day_key, set()).add((str(r["job_id"] or ""), int(r["clip_number"] or 1)))
+        except sqlite3.OperationalError:
+            pass
+
+        start_date = min_dt.astimezone(ist_tz).date()
+        for offset in range(30):
+            cur_date = start_date + timedelta(days=offset)
+            day_key = cur_date.strftime("%Y-%m-%d")
+            if len(day_clips.get(day_key, set())) >= shorts_per_day:
+                continue
+            for hh, mm in slots:
+                slot_ist = datetime(cur_date.year, cur_date.month, cur_date.day, hh, mm, 0, tzinfo=ist_tz)
+                slot_utc = slot_ist.astimezone(timezone.utc)
+                if slot_utc < min_dt:
+                    continue
+                if any(abs((slot_utc - existing).total_seconds()) < 2700 for existing in taken_utc):
+                    continue
+                if reserve_youtube and self.social_publisher and hasattr(self.social_publisher, "count_youtube_uploads_for_date"):
+                    if self.social_publisher.count_youtube_uploads_for_date(slot_utc.strftime("%Y-%m-%d")) >= 8:
+                        continue
+                return slot_utc
+        return self._safe_youtube_schedule_dt(min_dt) if reserve_youtube else min_dt
 
     def _finalize_rendering_runs(self, settings: dict[str, Any]) -> None:
         with self._connect() as db:
@@ -614,7 +716,7 @@ class AutopilotEngine:
 
             scheduled_cnt = 0
             last_err = ""
-            base_time = _now_utc() + timedelta(minutes=10)
+            next_min_dt = _now_utc() + timedelta(minutes=5)
             for idx, clip in enumerate(clips):
                 clip_no = int(clip.get("clip_number") or clip.get("number") or (idx + 1))
                 seo = clip.get("seo") or {}
@@ -666,9 +768,12 @@ class AutopilotEngine:
                         desc_parts.append(cta_line)
                     desc_parts.append("Turn long podcasts into viral Shorts automatically: https://clipcraft-ai-studio.pages.dev")
                 full_desc = "\n\n".join(desc_parts)
-                sched_dt = base_time + timedelta(hours=idx * stagger_hours)
-                if "youtube" in connected:
-                    sched_dt = self._safe_youtube_schedule_dt(sched_dt)
+                sched_dt = self._next_short_slot_utc(
+                    next_min_dt,
+                    settings,
+                    reserve_youtube=("youtube" in connected),
+                )
+                next_min_dt = sched_dt + timedelta(minutes=1)
                 default_tags = (
                     ["shorts", "atronix music", "chourshmusic", "hindi mashup", "bollywood lofi", "music", "acapella"]
                     if is_music_mode

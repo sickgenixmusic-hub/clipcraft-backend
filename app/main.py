@@ -2089,6 +2089,9 @@ class AutopilotSettingsUpdate(BaseModel):
     poll_interval_minutes: int | None = Field(default=None, ge=15, le=1440)
     default_stagger_hours: int | None = Field(default=None, ge=1, le=48)
     auto_traffic_cta: str | None = Field(default=None, max_length=300)
+    night_window_only: bool | None = None
+    shorts_per_day: int | None = Field(default=None, ge=1, le=5)
+    short_slots_ist: str | None = Field(default=None, max_length=64)
 
 
 class AutopilotChannelCreate(BaseModel):
@@ -2129,6 +2132,9 @@ def admin_autopilot_settings(body: AutopilotSettingsUpdate, _: dict = Depends(ad
         poll_interval_minutes=body.poll_interval_minutes,
         default_stagger_hours=body.default_stagger_hours,
         auto_traffic_cta=body.auto_traffic_cta,
+        night_window_only=body.night_window_only,
+        shorts_per_day=body.shorts_per_day,
+        short_slots_ist=body.short_slots_ist,
     )
     return {"status": "saved", "settings": updated}
 

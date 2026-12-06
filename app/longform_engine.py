@@ -333,10 +333,7 @@ class LongFormEngine:
                 if cfg["last_run_date"] == today_ist:
                     continue
                 # Heavy FFmpeg rendering runs in low-traffic 2:00 AM - 4:00 AM IST window when night mode is enabled
-                if cfg.get("night_window_only", True):
-                    if not (2 <= ist_now.hour < 4):
-                        continue
-                elif now_utc.hour < cfg["publish_hour_utc"]:
+                if cfg.get("night_window_only", True) and not (2 <= ist_now.hour < 4):
                     continue
                 with self._connect() as db:
                     active = db.execute(
