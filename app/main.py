@@ -751,6 +751,9 @@ def make_karaoke_ass(
         if watermark_top_center
         else f"Style: Watermark,{font},26,&H40FFFFFF,&H00FFFFFF,&H00000000,&H85000000,-1,0,0,0,100,100,0,0,1,2.5,1,9,24,24,28,1"
     )
+    k_bold = 0 if caption_style == "Minimal Style" else -1
+    k_outline = 1.6 if caption_style == "Minimal Style" else 9.0
+    k_shadow = 3.2 if caption_style == "Minimal Style" else 4.0
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {play_w}
@@ -760,7 +763,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Karaoke,{font},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&HB0000000,-1,0,0,0,100,100,1.5,0,1,9.0,4,{alignment},36,36,{margin_v},1
+Style: Karaoke,{font},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&HB0000000,{k_bold},0,0,0,100,100,1.5,0,1,{k_outline},{k_shadow},{alignment},36,36,{margin_v},1
 {hook_style_line}
 {wm_style}
 
@@ -4946,29 +4949,25 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
             h["face_cx"] = cx
             h["face_cy"] = cy
 
-            # MUSIC VISUAL MODE: Extract ONLY song audio + match emotion via Pexels/Pixabay B-roll or 2D/3D animation!
+            # MUSIC VISUAL MODE: 23M-style 1:1 aesthetic B-roll / 3D sky on black 9:16 + clean centered ALL-CAPS lyrics!
             if is_music_track and eff_framing != "split":
-                music_mood = detect_music_emotion(yt_title or hook_text, caption)
-                mood_colors = {"sad": "#60A5FA", "romantic": "#FB7185", "lofi": "#A78BFA", "hype": "#FACC15"}
                 music_ass_ok = make_karaoke_ass(
                     clip_transcript,
                     sub_start,
                     sub_end,
                     ass_file,
-                    caption_font="Poppins" if music_mood in ("sad", "romantic") else "Arial Black",
-                    caption_style="Viral Shorts",
-                    caption_color=mood_colors.get(music_mood, "#A78BFA"),
-                    caption_animation="pop",
+                    caption_font="Inter",
+                    caption_style="Minimal Style",
+                    caption_color="#FFFFFF",
+                    caption_animation="fade_in",
                     hook_title=None,
-                    caption_position="bottom",
-                    watermark_text=request.watermark_text or "@clipraag_ai",
-                    caption_size=request.caption_size,
+                    caption_position="middle",
+                    watermark_text="",
+                    caption_size="small",
                     caption_uppercase=True,
-                    caption_italic=True,
+                    caption_italic=False,
                     caption_pill=False,
-                    watermark_top_center=True,
-                    max_words_per_group=2,
-                    custom_margin_v=175,
+                    max_words_per_group=4,
                 )
                 try:
                     mv_enc = get_fast_video_encoder(threads=threads_per_job, quality="high")
