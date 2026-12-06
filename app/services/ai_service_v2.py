@@ -17,9 +17,20 @@ from faster_whisper import WhisperModel
 logger = logging.getLogger(__name__)
 
 
+from app.services.transcription import _detect_whisper_backend
+
+
 @lru_cache(maxsize=2)
 def _whisper_model(model_size: str) -> WhisperModel:
-    return WhisperModel(model_size, device="cpu", compute_type="int8")
+    device, compute_type = _detect_whisper_backend()
+    cpu_threads = int(os.environ.get("WHISPER_THREADS", min(16, max(4, os.cpu_count() or 8))))
+    return WhisperModel(
+        model_size,
+        device=device,
+        compute_type=compute_type,
+        cpu_threads=cpu_threads if device == "cpu" else 4,
+        num_workers=2 if device == "cpu" else 1,
+    )
 
 
 def download_audio_from_youtube(url: str, output_path: str = "downloads") -> str:
@@ -82,7 +93,7 @@ def analyze_transcript_with_gemini(transcript_text: str):
     api_key = os.getenv("GEMINI_API_KEY")
     if api_key:
         genai.configure(api_key=api_key)
-    model_name = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+    model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     model = genai.GenerativeModel(model_name)
     prompt = (
         "Analyze this English video transcript. Identify the top 3 engaging moments "

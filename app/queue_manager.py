@@ -91,7 +91,7 @@ init_queue_tables()
 # Concurrency Limiter & Worker State
 # -----------------------------------------------------------------------------
 class QueueManager:
-    def __init__(self, default_workers: int = 2):
+    def __init__(self, default_workers: int = 3):
         self._lock = threading.RLock()
         self.max_workers = default_workers
         self.maintenance_mode = False
@@ -99,6 +99,7 @@ class QueueManager:
         # Thread pool with upper capacity of 8 worker threads
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="render-worker")
         self._semaphore = threading.Semaphore(self.max_workers)
+        self._wake_event = threading.Event()
         
         # Live queue: list of job dicts
         self._queue: collections.deque[Dict[str, Any]] = collections.deque()
@@ -205,6 +206,7 @@ class QueueManager:
             except Exception as e:
                 logger.error("Failed to insert render_jobs record for %s: %s", job_id, e)
 
+        self._wake_event.set()
         return state
 
     def update_job_stage(self, job_id: str, stage: str, progress: int = 0) -> None:
@@ -275,8 +277,11 @@ class QueueManager:
         """Continuously pulls from the queue within concurrency limits."""
         while True:
             try:
-                time.sleep(0.5)
+                if not self._queue:
+                    self._wake_event.wait(timeout=0.5)
+                    self._wake_event.clear()
                 if self.maintenance_mode:
+                    time.sleep(0.25)
                     continue
 
                 if not self._queue:
@@ -344,35 +349,61 @@ class QueueManager:
         except Exception as exc:
             completed_at = datetime.now(timezone.utc)
             duration = (completed_at - started_at).total_seconds()
-            err_msg = str(exc)
-            tb = traceback.format_exc()
+            raw_detail = getattr(exc, "detail", None)
+            http_status = getattr(exc, "status_code", 500)
+            err_code = None
+            if isinstance(raw_detail, dict):
+                err_msg = str(raw_detail.get("message") or raw_detail.get("detail") or exc)
+                err_code = raw_detail.get("code")
+            elif isinstance(raw_detail, str) and raw_detail.strip():
+                err_msg = raw_detail.strip()
+            else:
+                err_msg = str(exc)
 
-            logger.error("Job %s execution failed: %s", job_id, err_msg)
+            tb = traceback.format_exc()
+            err_file = JOBS_DIR / job_id / "error.txt"
+            disk_err_msg = None
+            if err_file.is_file():
+                try:
+                    disk_err_msg = err_file.read_text(encoding="utf-8").strip()
+                except Exception:
+                    pass
+
+            db_err_msg = disk_err_msg or err_msg
+            logger.error("Job %s execution failed: %s", job_id, db_err_msg)
 
             # Categorize error
+            low_err = db_err_msg.lower()
             category = "runtime_error"
-            if "youtube" in err_msg.lower() or "yt_dlp" in err_msg.lower():
+            if "twitch" in low_err:
+                category = "twitch_download"
+            elif "youtube" in low_err or "yt_dlp" in low_err:
                 category = "youtube_download"
-            elif "ffmpeg" in err_msg.lower():
+            elif "ffmpeg" in low_err:
                 category = "ffmpeg_process"
-            elif "whisper" in err_msg.lower() or "transcribe" in err_msg.lower():
+            elif "whisper" in low_err or "transcribe" in low_err:
                 category = "whisper_transcribe"
 
-            log_system_error(
-                category=category,
-                message=err_msg,
-                job_id=job_id,
-                source_info=job_data.get("source_info", ""),
-                tb=tb,
-            )
+            if not disk_err_msg:
+                log_system_error(
+                    category=category,
+                    message=db_err_msg,
+                    job_id=job_id,
+                    source_info=job_data.get("source_info", ""),
+                    tb=tb,
+                )
 
             with self._lock:
-                self._active_jobs[job_id] = {
+                failed_state = {
                     "status": "failed",
                     "job_id": job_id,
                     "stage": "Processing failed",
                     "message": err_msg,
+                    "http_status": http_status,
                 }
+                if err_code:
+                    failed_state["code"] = err_code
+                self._active_jobs[job_id] = failed_state
 
             with get_db() as db:
                 db.execute("""
@@ -380,7 +411,7 @@ class QueueManager:
                     SET status = 'failed', stage = 'Failed', completed_at = ?,
                         duration_seconds = ?, error_message = ?
                     WHERE job_id = ?
-                """, (completed_at.isoformat(), duration, err_msg, job_id))
+                """, (completed_at.isoformat(), duration, db_err_msg[:2000], job_id))
 
         finally:
             self._semaphore.release()

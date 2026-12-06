@@ -14,5 +14,8 @@ installed_packages.txt
 
 # Backup code files
 app/main_backup*
+app/main_before_mp4_upload.py
 app/main_working.py.txt
 app/workers/highlight_detector_old.py
+.wrangler/
+app/.wrangler/
