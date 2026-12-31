@@ -110,7 +110,7 @@ def _credentials(plan_connection=None):
 def _billing_ready(plan_connection=None):
     key, secret, webhook = _credentials(plan_connection)
     env_flag = os.getenv("CLIPRAAG_ENABLE_PAYMENTS") == "1"
-    has_db_creds = bool(key.startswith("rzp_") and secret)
+    has_db_creds = bool(key.startswith("rzp_") and secret and webhook)
     return bool((env_flag and key.startswith("rzp_live_") and secret and webhook) or has_db_creds)
 
 
@@ -144,15 +144,23 @@ def _ensure_table(db):
         CREATE TABLE IF NOT EXISTS billing_orders (
             reference TEXT PRIMARY KEY, user_id TEXT NOT NULL, plan TEXT NOT NULL,
             amount INTEGER NOT NULL, link_id TEXT UNIQUE, checkout_url TEXT,
-            expires INTEGER NOT NULL, paid_at TEXT, currency TEXT NOT NULL DEFAULT 'INR'
+            expires INTEGER NOT NULL, paid_at TEXT, currency TEXT NOT NULL DEFAULT 'INR',
+            cycle TEXT NOT NULL DEFAULT 'monthly'
         )
     """)
     columns = "PRAGMA table_info(billing_orders)"
-    if not any(row[1] == "currency" for row in db.execute(columns)):
+    col_names = {row[1] for row in db.execute(columns)}
+    if "currency" not in col_names:
         try:
             db.execute("ALTER TABLE billing_orders ADD COLUMN currency TEXT NOT NULL DEFAULT 'INR'")
         except sqlite3.OperationalError:
             if not any(row[1] == "currency" for row in db.execute(columns)):
+                raise
+    if "cycle" not in col_names:
+        try:
+            db.execute("ALTER TABLE billing_orders ADD COLUMN cycle TEXT NOT NULL DEFAULT 'monthly'")
+        except sqlite3.OperationalError:
+            if not any(row[1] == "cycle" for row in db.execute(columns)):
                 raise
 
 
@@ -161,11 +169,11 @@ def _activate(db, entity, owner=None):
     if not isinstance(reference, str):
         return False
     row = db.execute(
-        "SELECT user_id,plan,amount,link_id,paid_at,currency FROM billing_orders WHERE reference=?", (reference,)
+        "SELECT user_id,plan,amount,link_id,paid_at,currency,COALESCE(cycle,'monthly') FROM billing_orders WHERE reference=?", (reference,)
     ).fetchone()
     if not row:
         return False
-    user_id, plan, amount, link_id, paid_at, currency = row
+    user_id, plan, amount, link_id, paid_at, currency, cycle = row
     if owner is not None and owner != user_id:
         return False
     if not (
@@ -185,7 +193,7 @@ def _activate(db, entity, owner=None):
             expiry = old_expiry
             if PLAN_RANK.get(account[0], 0) > PLAN_RANK.get(plan, 0):
                 plan = account[0]
-    expiry += timedelta(days=30)
+    expiry += timedelta(days=365 if str(cycle).lower() == "yearly" else 30)
     db.execute(
         """INSERT INTO accounts (user_id,plan,pro_until) VALUES (?,?,?)
         ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan,pro_until=excluded.pro_until""",
@@ -324,8 +332,8 @@ def install_billing(app, current_user, plan_connection, admin_user=None):
             if pending:
                 if pending[0] == body.plan and pending[1] and pending[2] == body.currency:
                     return {"checkout_url": pending[1]}
-            db.execute("INSERT INTO billing_orders (reference,user_id,plan,amount,expires,currency) VALUES (?,?,?,?,?,?)",
-                       (reference, user_id, body.plan, amount, expires, body.currency))
+            db.execute("INSERT INTO billing_orders (reference,user_id,plan,amount,expires,currency,cycle) VALUES (?,?,?,?,?,?,?)",
+                       (reference, user_id, body.plan, amount, expires, body.currency, body.cycle))
 
         creds = _credentials(plan_connection)
         duration_label = "365 days" if body.cycle == "yearly" else "30 days"
@@ -371,6 +379,8 @@ def install_billing(app, current_user, plan_connection, admin_user=None):
             raise HTTPException(503, "Payments are not available yet.")
         raw = await request.body()
         wh_secret = _credentials(plan_connection)[2]
+        if not wh_secret:
+            raise HTTPException(503, "Webhook secret is not configured.")
         expected = hmac.new(wh_secret.encode(), raw, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected, request.headers.get("x-razorpay-signature", "")):
             raise HTTPException(401, "Invalid webhook signature.")

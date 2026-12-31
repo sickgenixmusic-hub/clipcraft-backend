@@ -44,6 +44,51 @@ def _parse_iso(value: str | None) -> datetime | None:
         return None
 
 
+def _extract_video_id(url: str) -> str | None:
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    for pat in (
+        r"(?:v=|youtu\.be/|youtube\.com/live/|youtube\.com/shorts/)([A-Za-z0-9_-]{11})",
+        r"clips\.twitch\.tv/([A-Za-z0-9_-]+)",
+        r"twitch\.tv/videos/(\d+)",
+    ):
+        m = re.search(pat, raw, flags=re.I)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _is_single_video_url(url: str) -> bool:
+    raw = (url or "").strip().lower()
+    if not raw.startswith(("http://", "https://")):
+        return False
+    return bool(
+        re.search(
+            r"(?:youtube\.com/watch\?.*v=|youtu\.be/[a-z0-9_-]{6,}|youtube\.com/live/[a-z0-9_-]{6,}|youtube\.com/shorts/[a-z0-9_-]{6,}|clips\.twitch\.tv/|twitch\.tv/videos/)",
+            raw,
+            flags=re.I,
+        )
+    )
+
+
+def _fetch_video_title_fast(url: str, fallback: str = "", timeout: int = 10) -> str:
+    try:
+        resp = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": url, "format": "json"},
+            timeout=timeout,
+            headers={"User-Agent": "ClipRaag-Autopilot/1.0"},
+        )
+        if resp.ok:
+            title = str((resp.json() or {}).get("title") or "").strip()
+            if title:
+                return title[:140]
+    except Exception:
+        pass
+    return (fallback or _extract_video_id(url) or "Viral Source Video")[:140]
+
+
 def resolve_youtube_channel(channel_input: str, timeout: int = 12) -> tuple[str, str]:
     """Resolve a YouTube channel URL, @handle, or UC... ID into (channel_id, channel_name)."""
     raw = (channel_input or "").strip()
@@ -216,10 +261,31 @@ class AutopilotEngine:
                 )
             """)
             cols = {r["name"] for r in db.execute("PRAGMA table_info(autopilot_channels)").fetchall()}
+            added_channel_mode = "channel_mode" not in cols
+            if added_channel_mode:
+                db.execute("ALTER TABLE autopilot_channels ADD COLUMN channel_mode TEXT NOT NULL DEFAULT 'clipping'")
+                db.execute("UPDATE autopilot_channels SET channel_mode = 'music' WHERE auto_silence_cut = 0")
             if "target_social_id" not in cols:
                 db.execute("ALTER TABLE autopilot_channels ADD COLUMN target_social_id TEXT DEFAULT ''")
             if "target_instagram_id" not in cols:
                 db.execute("ALTER TABLE autopilot_channels ADD COLUMN target_instagram_id TEXT DEFAULT ''")
+            if "required_hashtags" not in cols:
+                db.execute("ALTER TABLE autopilot_channels ADD COLUMN required_hashtags TEXT DEFAULT ''")
+            if "required_mention" not in cols:
+                db.execute("ALTER TABLE autopilot_channels ADD COLUMN required_mention TEXT DEFAULT ''")
+            if "hook_title" not in cols:
+                db.execute("ALTER TABLE autopilot_channels ADD COLUMN hook_title TEXT DEFAULT ''")
+            if "min_clip_seconds" not in cols:
+                db.execute("ALTER TABLE autopilot_channels ADD COLUMN min_clip_seconds INTEGER NOT NULL DEFAULT 0")
+            if "max_clip_seconds" not in cols:
+                db.execute("ALTER TABLE autopilot_channels ADD COLUMN max_clip_seconds INTEGER NOT NULL DEFAULT 0")
+            if "campaign_id" not in cols:
+                db.execute("ALTER TABLE autopilot_channels ADD COLUMN campaign_id TEXT DEFAULT ''")
+            if "logo_data_url" not in cols:
+                db.execute("ALTER TABLE autopilot_channels ADD COLUMN logo_data_url TEXT DEFAULT ''")
+            if "logo_position" not in cols:
+                db.execute("ALTER TABLE autopilot_channels ADD COLUMN logo_position TEXT DEFAULT 'top-right'")
+
             s_cols = {r["name"] for r in db.execute("PRAGMA table_info(autopilot_settings)").fetchall()}
             if "night_window_only" not in s_cols:
                 db.execute("ALTER TABLE autopilot_settings ADD COLUMN night_window_only INTEGER NOT NULL DEFAULT 1")
@@ -227,6 +293,26 @@ class AutopilotEngine:
                 db.execute("ALTER TABLE autopilot_settings ADD COLUMN shorts_per_day INTEGER NOT NULL DEFAULT 3")
             if "short_slots_ist" not in s_cols:
                 db.execute("ALTER TABLE autopilot_settings ADD COLUMN short_slots_ist TEXT NOT NULL DEFAULT '09:00,14:00,20:00'")
+            if "clipping_youtube_id" not in s_cols:
+                db.execute("ALTER TABLE autopilot_settings ADD COLUMN clipping_youtube_id TEXT DEFAULT ''")
+            if "clipping_instagram_id" not in s_cols:
+                db.execute("ALTER TABLE autopilot_settings ADD COLUMN clipping_instagram_id TEXT DEFAULT ''")
+            if "clipping_template" not in s_cols:
+                db.execute("ALTER TABLE autopilot_settings ADD COLUMN clipping_template TEXT NOT NULL DEFAULT 'music_glow'")
+            if "clipping_watermark" not in s_cols:
+                db.execute("ALTER TABLE autopilot_settings ADD COLUMN clipping_watermark TEXT NOT NULL DEFAULT '@CastVaultHQ · ClipRaag.AI'")
+            if "auto_content_rewards" not in s_cols:
+                db.execute("ALTER TABLE autopilot_settings ADD COLUMN auto_content_rewards INTEGER NOT NULL DEFAULT 0")
+            if "clipping_hourly_mode" not in s_cols:
+                db.execute("ALTER TABLE autopilot_settings ADD COLUMN clipping_hourly_mode INTEGER NOT NULL DEFAULT 0")
+            if "clipping_shorts_per_day" not in s_cols:
+                db.execute("ALTER TABLE autopilot_settings ADD COLUMN clipping_shorts_per_day INTEGER NOT NULL DEFAULT 5")
+            if "clipping_slots_ist" not in s_cols:
+                db.execute(
+                    "ALTER TABLE autopilot_settings ADD COLUMN clipping_slots_ist TEXT NOT NULL DEFAULT '20:00,20:00,20:00,20:00,20:00'"
+                )
+            if "last_cr_sync_at" not in s_cols:
+                db.execute("ALTER TABLE autopilot_settings ADD COLUMN last_cr_sync_at TEXT DEFAULT ''")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS autopilot_runs (
                     id TEXT PRIMARY KEY,
@@ -244,6 +330,23 @@ class AutopilotEngine:
                     UNIQUE(channel_row_id, video_id)
                 )
             """)
+            r_cols = {r["name"] for r in db.execute("PRAGMA table_info(autopilot_runs)").fetchall()}
+            if "run_mode" not in r_cols:
+                db.execute("ALTER TABLE autopilot_runs ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'clipping'")
+            if "campaign_id" not in r_cols:
+                db.execute("ALTER TABLE autopilot_runs ADD COLUMN campaign_id TEXT DEFAULT ''")
+            if "required_hashtags" not in r_cols:
+                db.execute("ALTER TABLE autopilot_runs ADD COLUMN required_hashtags TEXT DEFAULT ''")
+            if "required_mention" not in r_cols:
+                db.execute("ALTER TABLE autopilot_runs ADD COLUMN required_mention TEXT DEFAULT ''")
+            if "target_social_id" not in r_cols:
+                db.execute("ALTER TABLE autopilot_runs ADD COLUMN target_social_id TEXT DEFAULT ''")
+            if "target_instagram_id" not in r_cols:
+                db.execute("ALTER TABLE autopilot_runs ADD COLUMN target_instagram_id TEXT DEFAULT ''")
+            if "platforms_json" not in r_cols:
+                db.execute("ALTER TABLE autopilot_runs ADD COLUMN platforms_json TEXT DEFAULT ''")
+            if "auto_publish" not in r_cols:
+                db.execute("ALTER TABLE autopilot_runs ADD COLUMN auto_publish INTEGER NOT NULL DEFAULT 1")
 
     def start(self) -> None:
         if self._worker_thread and self._worker_thread.is_alive():
@@ -281,13 +384,20 @@ class AutopilotEngine:
                 continue
             hh = int(m.group(1))
             mm = int(m.group(2) or 0)
-            if 0 <= hh <= 23 and 0 <= mm <= 59 and (hh, mm) not in parsed:
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
                 parsed.append((hh, mm))
-        slots = sorted(parsed) if parsed else list(default_slots)
-        cap = max(1, min(5, int(shorts_per_day or 3)))
+        cap = max(1, min(15, int(shorts_per_day or 3)))
+        if not parsed:
+            slots = list(default_slots)
+        elif len(set(parsed)) == 1 and cap > 1:
+            # Single explicit time (e.g. "20:00" with 5/day) batches all shorts at that slot
+            slots = [parsed[0]] * cap
+        else:
+            slots = sorted(parsed)
         if len(slots) >= cap:
             return slots[:cap]
-        for fallback in [(9, 0), (12, 30), (16, 0), (19, 30), (21, 30)]:
+        hourly_fallbacks = [(h, 0) for h in range(8, 23)]
+        for fallback in [(9, 0), (12, 30), (16, 0), (19, 30), (21, 30), *hourly_fallbacks]:
             if len(slots) >= cap:
                 break
             if fallback not in slots:
@@ -300,6 +410,7 @@ class AutopilotEngine:
         return ",".join(f"{h:02d}:{m:02d}" for h, m in slots)
 
     def get_settings(self) -> dict[str, Any]:
+        clipping_default = "20:00,20:00,20:00,20:00,20:00"
         with self._connect() as db:
             row = db.execute("SELECT * FROM autopilot_settings WHERE id = 1").fetchone()
         if not row:
@@ -312,10 +423,21 @@ class AutopilotEngine:
                 "night_window_only": True,
                 "shorts_per_day": 3,
                 "short_slots_ist": "09:00,14:00,20:00",
+                "clipping_youtube_id": "",
+                "clipping_instagram_id": "",
+                "clipping_template": "music_glow",
+                "clipping_watermark": "@CastVaultHQ · ClipRaag.AI",
+                "auto_content_rewards": False,
+                "clipping_hourly_mode": False,
+                "clipping_shorts_per_day": 5,
+                "clipping_slots_ist": clipping_default,
+                "last_cr_sync_at": "",
             }
         keys = set(row.keys())
-        shorts_per_day = max(1, min(5, int(row["shorts_per_day"] or 3))) if "shorts_per_day" in keys else 3
+        shorts_per_day = max(1, min(15, int(row["shorts_per_day"] or 3))) if "shorts_per_day" in keys else 3
         raw_slots = row["short_slots_ist"] if "short_slots_ist" in keys else "09:00,14:00,20:00"
+        clip_spd = max(1, min(15, int(row["clipping_shorts_per_day"] or 5))) if "clipping_shorts_per_day" in keys else 5
+        clip_raw_slots = (row["clipping_slots_ist"] or clipping_default) if "clipping_slots_ist" in keys else clipping_default
         return {
             "enabled": bool(row["enabled"]),
             "poll_interval_minutes": int(row["poll_interval_minutes"] or 60),
@@ -325,6 +447,15 @@ class AutopilotEngine:
             "night_window_only": bool(row["night_window_only"]) if "night_window_only" in keys else True,
             "shorts_per_day": shorts_per_day,
             "short_slots_ist": self._normalize_slots_str(raw_slots, shorts_per_day),
+            "clipping_youtube_id": (row["clipping_youtube_id"] or "") if "clipping_youtube_id" in keys else "",
+            "clipping_instagram_id": (row["clipping_instagram_id"] or "") if "clipping_instagram_id" in keys else "",
+            "clipping_template": (row["clipping_template"] or "music_glow") if "clipping_template" in keys else "music_glow",
+            "clipping_watermark": (row["clipping_watermark"] or "@CastVaultHQ · ClipRaag.AI") if "clipping_watermark" in keys else "@CastVaultHQ · ClipRaag.AI",
+            "auto_content_rewards": bool(row["auto_content_rewards"]) if "auto_content_rewards" in keys else False,
+            "clipping_hourly_mode": bool(row["clipping_hourly_mode"]) if "clipping_hourly_mode" in keys else False,
+            "clipping_shorts_per_day": clip_spd,
+            "clipping_slots_ist": self._normalize_slots_str(clip_raw_slots, clip_spd),
+            "last_cr_sync_at": (row["last_cr_sync_at"] or "") if "last_cr_sync_at" in keys else "",
         }
 
     def update_settings(
@@ -337,6 +468,14 @@ class AutopilotEngine:
         night_window_only: bool | None = None,
         shorts_per_day: int | None = None,
         short_slots_ist: str | None = None,
+        clipping_youtube_id: str | None = None,
+        clipping_instagram_id: str | None = None,
+        clipping_template: str | None = None,
+        clipping_watermark: str | None = None,
+        auto_content_rewards: bool | None = None,
+        clipping_hourly_mode: bool | None = None,
+        clipping_shorts_per_day: int | None = None,
+        clipping_slots_ist: str | None = None,
     ) -> dict[str, Any]:
         cur = self.get_settings()
         new_enabled = cur["enabled"] if enabled is None else bool(enabled)
@@ -344,16 +483,52 @@ class AutopilotEngine:
         new_stagger = max(1, min(48, int(default_stagger_hours or cur["default_stagger_hours"])))
         new_cta = cur["auto_traffic_cta"] if auto_traffic_cta is None else str(auto_traffic_cta).strip()[:300]
         new_night = cur["night_window_only"] if night_window_only is None else bool(night_window_only)
-        new_spd = max(1, min(5, int(shorts_per_day or cur["shorts_per_day"])))
+        new_spd = max(1, min(15, int(shorts_per_day or cur["shorts_per_day"])))
         raw_slots = cur["short_slots_ist"] if short_slots_ist is None else short_slots_ist
         new_slots = self._normalize_slots_str(raw_slots, new_spd)
+        new_clip_yt = cur["clipping_youtube_id"] if clipping_youtube_id is None else str(clipping_youtube_id).strip()[:64]
+        new_clip_ig = cur["clipping_instagram_id"] if clipping_instagram_id is None else str(clipping_instagram_id).strip()[:64]
+        valid_tpls = ("none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema", "music_glow")
+        new_clip_tpl = (
+            str(clipping_template).strip()
+            if clipping_template in valid_tpls
+            else cur["clipping_template"]
+        )
+        new_clip_wm = (
+            cur["clipping_watermark"]
+            if clipping_watermark is None
+            else (str(clipping_watermark).strip()[:48] or "@CastVaultHQ · ClipRaag.AI")
+        )
+        new_auto_cr = cur["auto_content_rewards"] if auto_content_rewards is None else bool(auto_content_rewards)
+        new_hourly = cur["clipping_hourly_mode"] if clipping_hourly_mode is None else bool(clipping_hourly_mode)
+        new_clip_spd = max(1, min(15, int(clipping_shorts_per_day or cur["clipping_shorts_per_day"])))
+        raw_clip_slots = cur["clipping_slots_ist"] if clipping_slots_ist is None else clipping_slots_ist
+        new_clip_slots = self._normalize_slots_str(raw_clip_slots, new_clip_spd)
         with self._connect() as db:
             db.execute(
                 """UPDATE autopilot_settings
                    SET enabled = ?, poll_interval_minutes = ?, default_stagger_hours = ?,
-                       auto_traffic_cta = ?, night_window_only = ?, shorts_per_day = ?, short_slots_ist = ?
+                       auto_traffic_cta = ?, night_window_only = ?, shorts_per_day = ?, short_slots_ist = ?,
+                       clipping_youtube_id = ?, clipping_instagram_id = ?, clipping_template = ?, clipping_watermark = ?,
+                       auto_content_rewards = ?, clipping_hourly_mode = ?, clipping_shorts_per_day = ?, clipping_slots_ist = ?
                    WHERE id = 1""",
-                (1 if new_enabled else 0, new_interval, new_stagger, new_cta, 1 if new_night else 0, new_spd, new_slots),
+                (
+                    1 if new_enabled else 0,
+                    new_interval,
+                    new_stagger,
+                    new_cta,
+                    1 if new_night else 0,
+                    new_spd,
+                    new_slots,
+                    new_clip_yt,
+                    new_clip_ig,
+                    new_clip_tpl,
+                    new_clip_wm,
+                    1 if new_auto_cr else 0,
+                    1 if new_hourly else 0,
+                    new_clip_spd,
+                    new_clip_slots,
+                ),
             )
         return self.get_settings()
 
@@ -365,11 +540,66 @@ class AutopilotEngine:
         d["auto_silence_cut"] = bool(d.get("auto_silence_cut"))
         d["voice_boost"] = bool(d.get("voice_boost"))
         d["auto_publish"] = bool(d.get("auto_publish"))
+        if not d.get("channel_mode"):
+            d["channel_mode"] = "music" if not d["auto_silence_cut"] else "clipping"
         try:
             d["platforms"] = json.loads(d.pop("platforms_json", '["youtube"]'))
         except Exception:
             d["platforms"] = ["youtube"]
         return d
+
+    @staticmethod
+    def _is_music_mode(item: dict[str, Any]) -> bool:
+        mode = str(item.get("channel_mode") or item.get("run_mode") or "").strip().lower()
+        if mode == "music":
+            return True
+        if mode == "clipping":
+            return False
+        if item.get("auto_silence_cut") is not None:
+            return not bool(item.get("auto_silence_cut"))
+        hint = f"{item.get('channel_name') or ''} {item.get('video_title') or ''}".lower()
+        return any(k in hint for k in ("music", "atronix", "mashup", "lofi", "lo-fi", "remix"))
+
+    @staticmethod
+    def _resolve_dest_youtube_id(
+        *,
+        explicit_id: str,
+        is_music: bool,
+        yt_list: list[dict[str, Any]],
+        settings: dict[str, Any],
+    ) -> str:
+        eid = (explicit_id or "").strip()
+        if eid:
+            return eid
+        if not yt_list:
+            return ""
+        connected_yt = [c for c in yt_list if c.get("connected")] or yt_list
+        if is_music:
+            m_ch = next(
+                (
+                    c for c in connected_yt
+                    if any(m in f"{c.get('account_name') or ''} {c.get('label') or ''}".lower() for m in ("music", "choursh", "atronix"))
+                ),
+                None,
+            )
+            if m_ch:
+                return str(m_ch.get("id") or "").strip()
+        else:
+            pref_id = str(settings.get("clipping_youtube_id") or "").strip()
+            if pref_id and any(c.get("id") == pref_id for c in connected_yt):
+                return pref_id
+            for kw_group in (("drop clipx", "drop clip", "clipx"), ("castvault", "cast vault", "clip", "podcast", "vault")):
+                c_ch = next(
+                    (
+                        c for c in connected_yt
+                        if any(k in f"{c.get('account_name') or ''} {c.get('label') or ''}".lower() for k in kw_group)
+                    ),
+                    None,
+                )
+                if c_ch:
+                    return str(c_ch.get("id") or "").strip()
+        def_ch = next((c for c in connected_yt if c.get("is_default")), None) or connected_yt[0]
+        return str((def_ch or {}).get("id") or "").strip()
 
     def list_channels(self) -> list[dict[str, Any]]:
         with self._connect() as db:
@@ -385,6 +615,9 @@ class AutopilotEngine:
             if str(p).lower() in ("youtube", "instagram")
         ] or ["youtube"]
 
+        auto_silence_cut = bool(payload.get("auto_silence_cut", True))
+        req_mode = str(payload.get("channel_mode") or "").strip().lower()
+        channel_mode = req_mode if req_mode in ("clipping", "music") else ("clipping" if auto_silence_cut else "music")
         row_id = uuid.uuid4().hex[:12]
         target_social_id = str(payload.get("target_social_id") or "").strip()[:64]
         target_instagram_id = str(payload.get("target_instagram_id") or "").strip()[:64]
@@ -398,24 +631,35 @@ class AutopilotEngine:
                 raise ValueError(f"Channel {channel_name} ({channel_id}) is already in your Autopilot watchlist.")
             db.execute(
                 """INSERT INTO autopilot_channels (
-                       id, channel_input, channel_id, channel_name, enabled,
+                       id, channel_input, channel_id, channel_name, enabled, channel_mode,
                        viral_template, ultra_quality, auto_silence_cut, voice_boost,
-                       caption_size, max_clips, target_clip_seconds, watermark_text,
+                       caption_size, max_clips, target_clip_seconds, min_clip_seconds, max_clip_seconds,
+                       watermark_text, hook_title, required_hashtags, required_mention,
+                       campaign_id, logo_data_url, logo_position,
                        platforms_json, auto_publish, target_social_id, target_instagram_id, created_at
-                   ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     row_id,
                     channel_input[:240],
                     channel_id,
                     channel_name[:80],
-                    payload.get("viral_template") if payload.get("viral_template") in ("none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema") else "rounded_cinema",
+                    channel_mode,
+                    payload.get("viral_template") if payload.get("viral_template") in ("none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema", "music_glow") else "music_glow",
                     1 if payload.get("ultra_quality", True) else 0,
-                    1 if payload.get("auto_silence_cut", True) else 0,
+                    1 if auto_silence_cut else 0,
                     1 if payload.get("voice_boost", True) else 0,
                     payload.get("caption_size") if payload.get("caption_size") in ("small", "medium", "large", "xlarge") else "large",
                     max(1, min(5, int(payload.get("max_clips", 2) or 2))),
                     max(15, min(60, int(payload.get("target_clip_seconds", 35) or 35))),
-                    str(payload.get("watermark_text", "@clipraag_ai") or "@clipraag_ai").strip()[:48],
+                    max(0, min(60, int(payload.get("min_clip_seconds", 0) or 0))),
+                    max(0, min(90, int(payload.get("max_clip_seconds", 0) or 0))),
+                    str(payload.get("watermark_text") if payload.get("watermark_text") is not None else "@clipraag_ai").strip()[:48],
+                    str(payload.get("hook_title", "") or "").strip()[:90],
+                    str(payload.get("required_hashtags", "") or "").strip()[:180],
+                    str(payload.get("required_mention", "") or "").strip()[:80],
+                    str(payload.get("campaign_id", "") or "").strip()[:64],
+                    str(payload.get("logo_data_url", "") or "").strip()[:1_500_000],
+                    str(payload.get("logo_position", "top-right") or "top-right").strip()[:24],
                     json.dumps(platforms),
                     1 if payload.get("auto_publish", True) else 0,
                     target_social_id,
@@ -474,30 +718,107 @@ class AutopilotEngine:
                 "SELECT * FROM autopilot_runs ORDER BY created_at DESC LIMIT ?",
                 (max(1, min(100, limit)),),
             ).fetchall()
-        return [dict(r) for r in rows]
+            out = [dict(r) for r in rows]
+            job_ids = [r["job_id"] for r in out if r.get("job_id")]
+            posts_by_job: dict[str, list[dict[str, str]]] = {}
+            if job_ids:
+                placeholders = ",".join("?" for _ in job_ids)
+                try:
+                    p_rows = db.execute(
+                        f"""SELECT job_id, platform, status, published_url, title
+                            FROM scheduled_posts
+                            WHERE job_id IN ({placeholders})""",
+                        job_ids,
+                    ).fetchall()
+                    for pr in p_rows:
+                        posts_by_job.setdefault(pr["job_id"], []).append(dict(pr))
+                except sqlite3.OperationalError:
+                    pass
+            camp_map: dict[str, dict[str, Any]] = {}
+            camp_ids = list({str(r.get("campaign_id") or "").strip() for r in out if r.get("campaign_id")})
+            if camp_ids:
+                placeholders = ",".join("?" for _ in camp_ids)
+                try:
+                    c_rows = db.execute(
+                        f"SELECT id, title, campaign_url, cpm_usd, region_eligible FROM cr_campaigns WHERE id IN ({placeholders})",
+                        camp_ids,
+                    ).fetchall()
+                    for cr in c_rows:
+                        camp_map[cr["id"]] = dict(cr)
+                except sqlite3.OperationalError:
+                    pass
+            # Sync published campaign clip URLs into cr_submissions so earnings tracker stays up to date
+            for r in out:
+                posts = posts_by_job.get(r.get("job_id") or "", [])
+                pub_links = [
+                    {"platform": p["platform"], "url": p["published_url"], "title": p.get("title") or ""}
+                    for p in posts
+                    if p.get("published_url")
+                ]
+                r["published_links"] = pub_links
+                cid = str(r.get("campaign_id") or "").strip()
+                camp = camp_map.get(cid)
+                r["campaign_url"] = (camp or {}).get("campaign_url") or ""
+                if cid and pub_links:
+                    try:
+                        for pl in pub_links:
+                            exists = db.execute(
+                                "SELECT id FROM cr_submissions WHERE clip_url = ?",
+                                (pl["url"],),
+                            ).fetchone()
+                            if not exists:
+                                db.execute(
+                                    """INSERT INTO cr_submissions (
+                                           id, user_id, campaign_title, clip_url, platform,
+                                           views, cpm_usd, indian_eligible, status, created_at
+                                       ) VALUES (?, 'admin_key', ?, ?, ?, 0, ?, ?, 'submitted', ?)""",
+                                    (
+                                        uuid.uuid4().hex[:12],
+                                        (camp or {}).get("title") or r.get("channel_name") or "Paid Clipping",
+                                        pl["url"],
+                                        "YouTube Shorts" if pl["platform"] == "youtube" else "Instagram Reels",
+                                        float((camp or {}).get("cpm_usd") or 1.5),
+                                        0 if (camp or {}).get("region_eligible") == "tier1_only" else 1,
+                                        _now_iso(),
+                                    ),
+                                )
+                    except sqlite3.OperationalError:
+                        pass
+        return out
 
     def _enqueue_video_for_channel(self, channel: dict[str, Any], entry: dict[str, str]) -> dict[str, Any]:
         run_id = uuid.uuid4().hex[:14]
         now_iso = _now_iso()
+        is_music = self._is_music_mode(channel)
+        run_mode = "music" if is_music else "clipping"
         job_id = self.enqueue_cb(
             {
                 "url": entry["url"],
                 "max_clips": int(channel.get("max_clips") or 2),
                 "target_clip_seconds": int(channel.get("target_clip_seconds") or 35),
-                "viral_template": channel.get("viral_template") or "pro_cinema",
+                "min_clip_seconds": int(channel.get("min_clip_seconds") or 0),
+                "max_clip_seconds": int(channel.get("max_clip_seconds") or 0),
+                "viral_template": channel.get("viral_template") or "rounded_cinema",
                 "ultra_quality": bool(channel.get("ultra_quality", True)),
-                "auto_silence_cut": bool(channel.get("auto_silence_cut", True)),
-                "voice_boost": bool(channel.get("voice_boost", True)),
+                "auto_silence_cut": bool(channel.get("auto_silence_cut", not is_music)),
+                "voice_boost": bool(channel.get("voice_boost", not is_music)),
                 "caption_size": channel.get("caption_size") or "large",
-                "watermark_text": channel.get("watermark_text") or "@clipraag_ai",
+                "watermark_text": str(channel.get("watermark_text") if channel.get("watermark_text") is not None else "@clipraag_ai"),
+                "hook_title": channel.get("hook_title") or "",
+                "logo_data_url": channel.get("logo_data_url") or "",
+                "logo_position": channel.get("logo_position") or "top-right",
             }
         )
+        plats = channel.get("platforms") or ["youtube"]
         with self._connect() as db:
             db.execute(
                 """INSERT INTO autopilot_runs (
                        id, channel_row_id, channel_name, video_id, video_title,
-                       video_url, job_id, status, published_count, created_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, 'rendering', 0, ?, ?)""",
+                       video_url, job_id, status, published_count, error_message,
+                       run_mode, campaign_id, required_hashtags, required_mention,
+                       target_social_id, target_instagram_id, platforms_json, auto_publish,
+                       created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, 'rendering', 0, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     run_id,
                     channel["id"],
@@ -506,16 +827,137 @@ class AutopilotEngine:
                     entry["title"],
                     entry["url"],
                     job_id,
+                    run_mode,
+                    str(channel.get("campaign_id") or "")[:64],
+                    str(channel.get("required_hashtags") or "")[:180],
+                    str(channel.get("required_mention") or "")[:80],
+                    str(channel.get("target_social_id") or "")[:64],
+                    str(channel.get("target_instagram_id") or "")[:64],
+                    json.dumps(plats),
+                    1 if channel.get("auto_publish", True) else 0,
                     now_iso,
                     now_iso,
                 ),
             )
-            db.execute(
-                "UPDATE autopilot_channels SET last_video_id = ?, last_checked_at = ?, last_error = '' WHERE id = ?",
-                (entry["video_id"], now_iso, channel["id"]),
-            )
+            if not str(channel.get("id") or "").startswith("direct_"):
+                db.execute(
+                    "UPDATE autopilot_channels SET last_video_id = ?, last_checked_at = ?, last_error = '' WHERE id = ?",
+                    (entry["video_id"], now_iso, channel["id"]),
+                )
             row = db.execute("SELECT * FROM autopilot_runs WHERE id = ?", (run_id,)).fetchone()
         return dict(row)
+
+    def queue_clipping_source(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Queue either a single video/live URL or a YouTube channel into Clipping Autopilot."""
+        source_url = str(payload.get("source_url") or payload.get("url") or "").strip()
+        if not source_url:
+            raise ValueError("Enter a YouTube video, live stream, Twitch clip, or YouTube channel URL.")
+
+        settings = self.get_settings()
+        target_yt = str(payload.get("target_social_id") or settings.get("clipping_youtube_id") or "").strip()
+        target_ig = str(payload.get("target_instagram_id") or settings.get("clipping_instagram_id") or "").strip()
+        template = payload.get("viral_template") or settings.get("clipping_template") or "rounded_cinema"
+        raw_wm = payload.get("watermark_text")
+        watermark = str(settings.get("clipping_watermark") or "@CastVaultHQ · ClipRaag.AI").strip() if raw_wm is None else str(raw_wm).strip()
+        platforms = [
+            p for p in (payload.get("platforms") or ["youtube"])
+            if str(p).lower() in ("youtube", "instagram")
+        ] or ["youtube"]
+
+        if _is_single_video_url(source_url):
+            vid = _extract_video_id(source_url) or uuid.uuid4().hex[:11]
+            campaign_id = str(payload.get("campaign_id") or "").strip()[:64]
+            channel_row_id = f"direct_{campaign_id or 'clip'}"
+            force_reclip = bool(payload.get("force_reclip", False))
+            with self._connect() as db:
+                existing = db.execute(
+                    "SELECT * FROM autopilot_runs WHERE channel_row_id = ? AND video_id = ?",
+                    (channel_row_id, vid),
+                ).fetchone()
+            if existing and not force_reclip:
+                ex = dict(existing)
+                return {
+                    "status": "already_queued",
+                    "message": f"Already in Autopilot ({ex.get('status')}): {ex.get('video_title') or vid}",
+                    "run": ex,
+                }
+            if existing and force_reclip:
+                vid = f"{vid}_{uuid.uuid4().hex[:4]}"
+
+            title = _fetch_video_title_fast(source_url, fallback=str(payload.get("title") or "").strip())
+            label = str(payload.get("channel_name") or payload.get("creator") or "CastVault Clipping").strip()[:80]
+            pseudo_channel = {
+                "id": channel_row_id,
+                "channel_name": label,
+                "channel_mode": "clipping",
+                "viral_template": template,
+                "ultra_quality": True,
+                "auto_silence_cut": True,
+                "voice_boost": True,
+                "caption_size": payload.get("caption_size") or "large",
+                "max_clips": max(1, min(5, int(payload.get("max_clips") or 2))),
+                "target_clip_seconds": max(15, min(60, int(payload.get("target_clip_seconds") or 35))),
+                "min_clip_seconds": max(0, min(60, int(payload.get("min_clip_seconds") or 0))),
+                "max_clip_seconds": max(0, min(90, int(payload.get("max_clip_seconds") or 0))),
+                "watermark_text": watermark,
+                "hook_title": str(payload.get("hook_title") or "").strip()[:90],
+                "required_hashtags": str(payload.get("required_hashtags") or "").strip()[:180],
+                "required_mention": str(payload.get("required_mention") or "").strip()[:80],
+                "campaign_id": campaign_id,
+                "logo_data_url": str(payload.get("logo_data_url") or "")[:1_500_000],
+                "logo_position": str(payload.get("logo_position") or "top-right")[:24],
+                "platforms": platforms,
+                "auto_publish": bool(payload.get("auto_publish", True)),
+                "target_social_id": target_yt,
+                "target_instagram_id": target_ig,
+            }
+            run = self._enqueue_video_for_channel(
+                pseudo_channel,
+                {"video_id": vid, "title": title, "url": source_url},
+            )
+            return {"status": "queued", "kind": "video", "run": run}
+
+        # Otherwise treat as a YouTube Channel URL / @handle -> add to Watchlist & clip latest immediately
+        channel_id, detected_name = resolve_youtube_channel(source_url)
+        with self._connect() as db:
+            existing_ch = db.execute(
+                "SELECT * FROM autopilot_channels WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+        if existing_ch:
+            ch = self._serialize_channel(existing_ch)
+            run_res = self.run_channel_now(ch["id"])
+            return {"status": run_res.get("status", "ok"), "kind": "channel", "channel": ch, **run_res}
+
+        ch = self.add_channel(
+            {
+                "channel_input": source_url,
+                "channel_name": str(payload.get("channel_name") or payload.get("creator") or detected_name).strip(),
+                "channel_mode": "clipping",
+                "viral_template": template,
+                "ultra_quality": True,
+                "auto_silence_cut": True,
+                "voice_boost": True,
+                "caption_size": payload.get("caption_size") or "large",
+                "max_clips": max(1, min(5, int(payload.get("max_clips") or 2))),
+                "target_clip_seconds": max(15, min(60, int(payload.get("target_clip_seconds") or 35))),
+                "min_clip_seconds": max(0, min(60, int(payload.get("min_clip_seconds") or 0))),
+                "max_clip_seconds": max(0, min(90, int(payload.get("max_clip_seconds") or 0))),
+                "watermark_text": watermark,
+                "hook_title": str(payload.get("hook_title") or "").strip(),
+                "required_hashtags": str(payload.get("required_hashtags") or "").strip(),
+                "required_mention": str(payload.get("required_mention") or "").strip(),
+                "campaign_id": str(payload.get("campaign_id") or "").strip(),
+                "logo_data_url": str(payload.get("logo_data_url") or ""),
+                "logo_position": str(payload.get("logo_position") or "top-right"),
+                "platforms": platforms,
+                "auto_publish": bool(payload.get("auto_publish", True)),
+                "target_social_id": target_yt,
+                "target_instagram_id": target_ig,
+            }
+        )
+        run_res = self.run_channel_now(ch["id"])
+        return {"status": run_res.get("status", "created"), "kind": "channel", "channel": ch, **run_res}
 
     def run_channel_now(self, row_id: str) -> dict[str, Any]:
         """Check a channel RSS feed immediately and enqueue its latest unclipped video."""
@@ -525,7 +967,7 @@ class AutopilotEngine:
             raise LookupError("Autopilot channel not found.")
         channel = self._serialize_channel(ch_row)
         try:
-            feed_name, entries = fetch_latest_rss_entries(channel["channel_id"], limit=5)
+            feed_name, entries = fetch_latest_rss_entries(channel["channel_id"], limit=15)
             now_iso = _now_iso()
             if feed_name and channel["channel_name"] == channel["channel_id"]:
                 with self._connect() as db:
@@ -546,6 +988,48 @@ class AutopilotEngine:
                 if not seen:
                     run = self._enqueue_video_for_channel(channel, entry)
                     return {"status": "queued", "run": run}
+
+            # Fallback beyond the latest 15 RSS uploads so daily 3-Short channels keep pulling back-catalog songs
+            try:
+                import subprocess
+
+                res = subprocess.run(
+                    [
+                        "yt-dlp",
+                        "--flat-playlist",
+                        "--dump-single-json",
+                        "--no-warnings",
+                        "--playlist-end",
+                        "50",
+                        f"https://www.youtube.com/channel/{channel['channel_id']}/videos",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    pl = json.loads(res.stdout)
+                    for item in pl.get("entries") or []:
+                        vid = str(item.get("id") or "").strip()
+                        live_st = str(item.get("live_status") or "").lower()
+                        if not vid or live_st in ("is_live", "is_upcoming") or (item.get("duration") or 180) < 90:
+                            continue
+                        with self._connect() as db:
+                            seen = db.execute(
+                                "SELECT id FROM autopilot_runs WHERE channel_row_id = ? AND video_id = ?",
+                                (row_id, vid),
+                            ).fetchone()
+                        if not seen:
+                            fallback_entry = {
+                                "video_id": vid,
+                                "title": str(item.get("title") or vid)[:140],
+                                "url": f"https://www.youtube.com/watch?v={vid}",
+                            }
+                            run = self._enqueue_video_for_channel(channel, fallback_entry)
+                            return {"status": "queued", "run": run}
+            except Exception as pl_exc:
+                log.warning("Autopilot playlist fallback failed for %s: %s", channel.get("channel_name"), pl_exc)
+
             return {"status": "up_to_date", "message": "Latest videos from this channel are already clipped."}
         except Exception as exc:
             with self._connect() as db:
@@ -574,33 +1058,50 @@ class AutopilotEngine:
         *,
         dest_account_id: str = "",
         reserve_youtube: bool = False,
+        slots_str: str | None = None,
+        cap_per_day: int | None = None,
     ) -> datetime:
-        """Find the next open IST daily Short upload slot per destination channel (default 3/day/channel)."""
+        """Find the next open IST daily Short upload slot per destination channel."""
         ist_tz = timezone(timedelta(hours=5, minutes=30))
-        shorts_per_day = max(1, min(5, int(settings.get("shorts_per_day") or 3)))
-        slots = self._parse_short_slots_ist(settings.get("short_slots_ist"), shorts_per_day)
+        shorts_per_day = max(1, min(15, int(cap_per_day or settings.get("shorts_per_day") or 3)))
+        raw_slots = slots_str if slots_str is not None else settings.get("short_slots_ist")
+        slots = self._parse_short_slots_ist(raw_slots, shorts_per_day)
+        yt_daily_limit = max(15, shorts_per_day)
+
+        slot_capacity: dict[tuple[int, int], int] = {}
+        for s in slots:
+            slot_capacity[s] = slot_capacity.get(s, 0) + 1
+        has_dense_or_batch_slots = any(c > 1 for c in slot_capacity.values()) or any(
+            abs((slots[i + 1][0] * 60 + slots[i + 1][1]) - (slots[i][0] * 60 + slots[i][1])) < 45
+            for i in range(len(slots) - 1)
+        )
 
         day_clips: dict[str, set[tuple[str, int]]] = {}
+        day_slot_used: dict[tuple[str, int, int], set[tuple[str, int]]] = {}
         taken_utc: list[datetime] = []
         dest_id = (dest_account_id or "").strip()
         try:
             with self._connect() as db:
                 rows = db.execute(
-                    """SELECT job_id, clip_number, scheduled_at, target_account_id
+                    """SELECT job_id, clip_number, scheduled_at, publish_at, target_account_id, post_type
                        FROM scheduled_posts
-                       WHERE created_by = 'autopilot'
-                         AND status IN ('scheduled', 'publishing', 'published')"""
+                       WHERE status IN ('scheduled', 'publishing', 'published')
+                         AND (post_type IS NULL OR post_type != 'long')"""
                 ).fetchall()
             for r in rows:
                 row_acc = str(r["target_account_id"] or "").strip()
                 if dest_id and row_acc and row_acc != dest_id:
                     continue
-                dt = _parse_iso(r["scheduled_at"])
+                dt = _parse_iso(r["publish_at"]) or _parse_iso(r["scheduled_at"])
                 if not dt:
                     continue
                 taken_utc.append(dt)
-                day_key = dt.astimezone(ist_tz).strftime("%Y-%m-%d")
-                day_clips.setdefault(day_key, set()).add((str(r["job_id"] or ""), int(r["clip_number"] or 1)))
+                dt_ist = dt.astimezone(ist_tz)
+                day_key = dt_ist.strftime("%Y-%m-%d")
+                clip_key = (str(r["job_id"] or ""), int(r["clip_number"] or 1))
+                day_clips.setdefault(day_key, set()).add(clip_key)
+                bucket = (day_key, dt_ist.hour, dt_ist.minute)
+                day_slot_used.setdefault(bucket, set()).add(clip_key)
         except sqlite3.OperationalError:
             pass
 
@@ -615,18 +1116,31 @@ class AutopilotEngine:
                 slot_utc = slot_ist.astimezone(timezone.utc)
                 if slot_utc < min_dt:
                     continue
-                if any(abs((slot_utc - existing).total_seconds()) < 2700 for existing in taken_utc):
+                if has_dense_or_batch_slots:
+                    if len(day_slot_used.get((day_key, hh, mm), set())) >= slot_capacity[(hh, mm)]:
+                        continue
+                elif any(abs((slot_utc - existing).total_seconds()) < 2700 for existing in taken_utc):
                     continue
                 if reserve_youtube and self.social_publisher and hasattr(self.social_publisher, "count_youtube_uploads_for_date"):
-                    if self.social_publisher.count_youtube_uploads_for_date(slot_utc.strftime("%Y-%m-%d")) >= 10:
+                    if self.social_publisher.count_youtube_uploads_for_date(slot_utc.strftime("%Y-%m-%d"), target_account_id=dest_id) >= yt_daily_limit:
                         continue
                 return slot_utc
-        return self._safe_youtube_schedule_dt(min_dt) if reserve_youtube else min_dt
+        return self._safe_youtube_schedule_dt(min_dt, max_daily_uploads=yt_daily_limit) if reserve_youtube else min_dt
 
     def _finalize_rendering_runs(self, settings: dict[str, Any]) -> None:
         with self._connect() as db:
             pending = db.execute(
-                """SELECT r.*, c.channel_input, c.platforms_json, c.auto_publish, c.auto_silence_cut, c.target_social_id, c.target_instagram_id
+                """SELECT r.*,
+                          c.channel_input,
+                          c.channel_mode AS ch_mode,
+                          c.platforms_json AS ch_platforms_json,
+                          c.auto_publish AS ch_auto_publish,
+                          c.auto_silence_cut,
+                          c.target_social_id AS ch_target_social_id,
+                          c.target_instagram_id AS ch_target_instagram_id,
+                          c.required_hashtags AS ch_required_hashtags,
+                          c.required_mention AS ch_required_mention,
+                          c.campaign_id AS ch_campaign_id
                    FROM autopilot_runs r
                    LEFT JOIN autopilot_channels c ON c.id = r.channel_row_id
                    WHERE r.status IN ('queued', 'rendering')"""
@@ -636,7 +1150,6 @@ class AutopilotEngine:
             return
 
         accounts = self.social_publisher.get_accounts_summary() if self.social_publisher else {}
-        stagger_hours = max(1, int(settings.get("default_stagger_hours") or 4))
         cta_line = (settings.get("auto_traffic_cta") or "").strip()
 
         for row in pending:
@@ -676,26 +1189,33 @@ class AutopilotEngine:
             if res_data.get("status") not in ("completed", "success") or not clips:
                 continue
 
+            rkeys = set(row.keys())
+            raw_plats = (row["platforms_json"] if "platforms_json" in rkeys else "") or (row["ch_platforms_json"] if "ch_platforms_json" in rkeys else "") or '["youtube"]'
             try:
-                desired = json.loads(row["platforms_json"] or '["youtube"]')
+                desired = json.loads(raw_plats)
             except Exception:
                 desired = ["youtube"]
-            target_yt_id = str(row["target_social_id"] or "").strip() if "target_social_id" in row.keys() else ""
-            target_ig_id = str(row["target_instagram_id"] or "").strip() if "target_instagram_id" in row.keys() else ""
+            is_music_mode = self._is_music_mode(
+                {
+                    "channel_mode": (row["ch_mode"] if "ch_mode" in rkeys else "") or (row["run_mode"] if "run_mode" in rkeys else ""),
+                    "auto_silence_cut": row["auto_silence_cut"] if "auto_silence_cut" in rkeys else None,
+                    "channel_name": row["channel_name"],
+                    "video_title": row["video_title"],
+                }
+            )
+            explicit_yt_id = str((row["target_social_id"] if "target_social_id" in rkeys else "") or (row["ch_target_social_id"] if "ch_target_social_id" in rkeys else "") or "").strip()
+            target_ig_id = str((row["target_instagram_id"] if "target_instagram_id" in rkeys else "") or (row["ch_target_instagram_id"] if "ch_target_instagram_id" in rkeys else "") or "").strip()
+            if not is_music_mode and not target_ig_id:
+                target_ig_id = str(settings.get("clipping_instagram_id") or "").strip()
             yt_list = accounts.get("youtube_channels") or []
             ig_list = accounts.get("instagram_channels") or []
-            if not target_yt_id and yt_list:
-                ch_hint = f"{row['channel_name'] or ''} {row['video_title'] or ''}".lower()
-                if any(k in ch_hint for k in ("music", "atronix", "mashup", "lofi", "remix")):
-                    m_ch = next(
-                        (
-                            c for c in yt_list
-                            if c.get("connected") and any(m in str(c.get("account_name") or "").lower() for m in ("music", "choursh", "atronix"))
-                        ),
-                        None,
-                    )
-                    if m_ch:
-                        target_yt_id = str(m_ch.get("id") or "").strip()
+            target_yt_id = self._resolve_dest_youtube_id(
+                explicit_id=explicit_yt_id,
+                is_music=is_music_mode,
+                yt_list=yt_list,
+                settings=settings,
+            )
+
             yt_ok = bool(accounts.get("youtube", {}).get("connected"))
             if target_yt_id and yt_list:
                 yt_match = next((c for c in yt_list if c.get("id") == target_yt_id), None)
@@ -709,7 +1229,8 @@ class AutopilotEngine:
                 if (yt_ok if p == "youtube" else (ig_ok if p == "instagram" else accounts.get(p, {}).get("connected")))
             ]
             target_accounts = {k: v for k, v in (("youtube", target_yt_id), ("instagram", target_ig_id)) if v}
-            auto_publish = bool(row["auto_publish"]) and bool(connected)
+            auto_pub_val = row["ch_auto_publish"] if ("ch_auto_publish" in rkeys and row["ch_auto_publish"] is not None) else (row["auto_publish"] if "auto_publish" in rkeys else 1)
+            auto_publish = bool(auto_pub_val) and bool(connected)
 
             if not auto_publish:
                 with self._connect() as db:
@@ -719,21 +1240,46 @@ class AutopilotEngine:
                     )
                 continue
 
+            req_hashtags = str((row["required_hashtags"] if "required_hashtags" in rkeys else "") or (row["ch_required_hashtags"] if "ch_required_hashtags" in rkeys else "") or "").strip()
+            req_mention = str((row["required_mention"] if "required_mention" in rkeys else "") or (row["ch_required_mention"] if "ch_required_mention" in rkeys else "") or "").strip()
+            campaign_id = str((row["campaign_id"] if "campaign_id" in rkeys else "") or (row["ch_campaign_id"] if "ch_campaign_id" in rkeys else "") or "").strip()
+
             scheduled_cnt = 0
             last_err = ""
             next_min_dt = _now_utc() + timedelta(minutes=5)
+            used_lyric_hooks: set[str] = set()
             for idx, clip in enumerate(clips):
                 clip_no = int(clip.get("clip_number") or clip.get("number") or (idx + 1))
                 seo = clip.get("seo") or {}
                 yt_seo = seo.get("youtube") or {}
                 ig_seo = seo.get("instagram") or {}
-                raw_source_title = (row["video_title"] or "Viral Mix").strip()
-                title_and_ch = f"{raw_source_title} {row['channel_name'] or ''}".lower()
-                is_music_mode = (row["auto_silence_cut"] == 0) or any(
-                    kw in title_and_ch
-                    for kw in ("music", "mashup", "chillout", "lofi", "lo-fi", "remix", "song", "beats", "mix ")
+                raw_source_title = (row["video_title"] or ("Viral Mix" if is_music_mode else "Viral Clip")).strip()
+                lyric_hook = str(clip.get("hook_title") or "").strip()
+                if lyric_hook and lyric_hook.lower() in used_lyric_hooks:
+                    cap_lines = [ln.strip() for ln in str(clip.get("caption") or "").splitlines() if len(ln.strip()) >= 8]
+                    alt_line = next((ln[:44] for ln in cap_lines if ln.lower() not in used_lyric_hooks and ln.lower() not in raw_source_title.lower()), "")
+                    lyric_hook = alt_line or f"{lyric_hook[:34].strip()} (Cut {clip_no})"
+                if lyric_hook:
+                    used_lyric_hooks.add(lyric_hook.lower())
+                has_real_lyric_hook = bool(
+                    lyric_hook
+                    and len(lyric_hook) >= 6
+                    and "part " not in lyric_hook.lower()
+                    and "highlight" not in lyric_hook.lower()
+                    and lyric_hook.lower() not in raw_source_title.lower()
                 )
-                clean_music_title = f"🎧 {raw_source_title[:68].strip()} (Part {clip_no}) #Shorts"
+                mood_em = {"sad": "💔", "romantic": "🥀", "hype": "🔥", "devotional": "🙏", "lofi": "🌙"}.get(
+                    str(clip.get("music_emotion") or "").lower(), "🎧"
+                )
+                short_song = (
+                    re.sub(r"\s*[-|]\s*(?:Atronix|Choursh|Chillout|Non-Stop).*$", "", raw_source_title, flags=re.I).strip()[:34]
+                    or raw_source_title[:34].strip()
+                )
+                clean_music_title = (
+                    f"{mood_em} {lyric_hook[:44].strip()} — {short_song} #Shorts"
+                    if has_real_lyric_hook
+                    else f"{mood_em} {raw_source_title[:68].strip()} (Part {clip_no}) #Shorts"
+                )
                 raw_spoken_title = (
                     clip.get("title")
                     or yt_seo.get("title")
@@ -741,19 +1287,22 @@ class AutopilotEngine:
                     or raw_source_title
                     or f"Viral Clip #{clip_no}"
                 ).strip()
-                if not is_music_mode and not re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", raw_spoken_title):
-                    low_t = raw_spoken_title.lower()
-                    em = (
-                        "💯" if any(k in low_t for k in ("fail", "win", "success", "mindset", "trust", "respect"))
-                        else "💰" if any(k in low_t for k in ("money", "paid", "pay", "billion", "million", "rich", "salary"))
-                        else "🤯" if any(k in low_t for k in ("secret", "hidden", "shock", "crazy", "never"))
-                        else "🎙️" if any(k in low_t for k in ("podcast", "interview", "asked", "truth"))
-                        else "🔥"
-                    )
-                    if "#shorts" in low_t:
-                        raw_spoken_title = re.sub(r"\s*#shorts\b", f" {em} #Shorts", raw_spoken_title, flags=re.I)
-                    else:
-                        raw_spoken_title = f"{raw_spoken_title[:88].strip()} {em}"
+                if not is_music_mode:
+                    if not re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", raw_spoken_title):
+                        low_t = raw_spoken_title.lower()
+                        em = (
+                            "💯" if any(k in low_t for k in ("fail", "win", "success", "mindset", "trust", "respect"))
+                            else "💰" if any(k in low_t for k in ("money", "paid", "pay", "billion", "million", "rich", "salary"))
+                            else "🤯" if any(k in low_t for k in ("secret", "hidden", "shock", "crazy", "never"))
+                            else "🎙️" if any(k in low_t for k in ("podcast", "interview", "asked", "truth"))
+                            else "🔥"
+                        )
+                        if "#shorts" in low_t:
+                            raw_spoken_title = re.sub(r"\s*#shorts\b", f" {em} #Shorts", raw_spoken_title, flags=re.I)
+                        else:
+                            raw_spoken_title = f"{raw_spoken_title[:80].strip()} {em}"
+                    if "#shorts" not in raw_spoken_title.lower():
+                        raw_spoken_title = f"{raw_spoken_title[:84].strip()} #Shorts"
                 clip_title = (clean_music_title if is_music_mode else raw_spoken_title).strip()
                 if is_music_mode:
                     base_desc = (
@@ -761,7 +1310,7 @@ class AutopilotEngine:
                         or f"{raw_source_title} — Studio Bass & Cinema Audio Cut."
                     ).strip()
                     src_name = (row["channel_name"] or "Atronix Music").strip()
-                    ch_inp = str(row["channel_input"] or "") if "channel_input" in row.keys() else ""
+                    ch_inp = str(row["channel_input"] or "") if "channel_input" in rkeys else ""
                     m_handle = re.search(r"(@[A-Za-z0-9_.-]+)", ch_inp)
                     handle_str = f" ({m_handle.group(1)})" if m_handle else ""
                     credit_lines = [f"🎵 Original Song & Credit: {src_name}{handle_str}"]
@@ -779,33 +1328,55 @@ class AutopilotEngine:
                         or clip_title
                     ).strip()
                     desc_parts = [base_desc]
+                    if req_mention or req_hashtags:
+                        comp_line = " ".join(p for p in (req_mention, req_hashtags) if p).strip()
+                        if comp_line:
+                            desc_parts.append(comp_line)
+                    if row["video_url"]:
+                        src_label = (row["channel_name"] or "Original Creator").strip()
+                        desc_parts.append(f"🎙️ Source ({src_label}): {row['video_url']}")
                     if cta_line:
                         desc_parts.append(cta_line)
                     desc_parts.append("Turn long podcasts into viral Shorts automatically: https://clipcraft-ai-studio.pages.dev")
                 full_desc = "\n\n".join(desc_parts)
-                dest_yt = target_yt_id
-                if not dest_yt and yt_list:
-                    def_yt = next((c for c in yt_list if c.get("connected") and c.get("is_default")), None) or next(
-                        (c for c in yt_list if c.get("connected")), None
-                    )
-                    dest_yt = str((def_yt or {}).get("id") or "").strip()
                 sched_dt = self._next_short_slot_utc(
                     next_min_dt,
                     settings,
-                    dest_account_id=dest_yt or target_ig_id,
+                    dest_account_id=target_yt_id or target_ig_id,
                     reserve_youtube=("youtube" in connected),
+                    slots_str=(settings.get("clipping_slots_ist") if not is_music_mode else None),
+                    cap_per_day=(settings.get("clipping_shorts_per_day") if not is_music_mode else None),
                 )
-                next_min_dt = sched_dt + timedelta(minutes=1)
+                if sched_dt > next_min_dt:
+                    next_min_dt = sched_dt
                 default_tags = (
                     ["shorts", "atronix music", "chourshmusic", "hindi mashup", "bollywood lofi", "music", "acapella"]
                     if is_music_mode
                     else ["shorts", "podcastclips", "broadcast", "castvaulthq", "clipraag"]
                 )
-                yt_tags = yt_seo.get("tags") or default_tags
-                hashtag_str = "#Shorts #AtronixMusic #ChourshMusic #Mashup #Acapella" if is_music_mode else "#Shorts #Podcast #Reels #CastVaultHQ"
+                extra_tags = [t.lstrip("#@").strip() for t in f"{req_hashtags} {req_mention}".split() if t.strip()]
+                yt_tags = list(dict.fromkeys([*(yt_seo.get("tags") or default_tags), *extra_tags]))[:18]
+                hashtag_str = (
+                    "#Shorts #AtronixMusic #ChourshMusic #Mashup #Acapella"
+                    if is_music_mode
+                    else (" ".join(dict.fromkeys(["#Shorts", "#Podcast", "#Reels", "#CastVaultHQ", *req_hashtags.split()]))).strip()
+                )
                 ig_cap = (ig_seo.get("caption") or f"{clip_title}\n\n{hashtag_str}").strip()
+                if req_mention and req_mention not in ig_cap:
+                    ig_cap = f"{ig_cap}\n\n{req_mention}"
                 if cta_line and cta_line not in ig_cap:
                     ig_cap = f"{ig_cap}\n\n{cta_line}"
+                first_comment = (
+                    "Which line hits the hardest? Drop your favorite lyric below 💔👇\n\n"
+                    "🎧 Separate vocals & instrumental free: https://clipcraft-ai-studio.pages.dev/acapella"
+                    if is_music_mode
+                    else "Agree or disagree? Drop your take below 👇\n\n⚡ Auto-clip podcasts in 30s: https://clipcraft-ai-studio.pages.dev"
+                )
+                playlist_name = (
+                    "Late Night Lofi & Heartbreak Mashups 2026"
+                    if is_music_mode
+                    else ("Paid Clipping & Brand Highlights" if campaign_id else "CastVault — Viral Podcast & Creator Clips")
+                )
                 try:
                     created = self.social_publisher.create_or_publish(
                         job_id=job_id,
@@ -819,6 +1390,8 @@ class AutopilotEngine:
                         scheduled_at=sched_dt.isoformat(),
                         created_by="autopilot",
                         target_accounts=target_accounts or None,
+                        first_comment=first_comment,
+                        playlist_name=playlist_name,
                     )
                     scheduled_cnt += len(created)
                 except Exception as exc:
@@ -833,6 +1406,104 @@ class AutopilotEngine:
                     (final_status, scheduled_cnt, last_err, _now_iso(), row["id"]),
                 )
 
+    def _auto_discover_and_queue_content_rewards(
+        self,
+        settings: dict[str, Any],
+        accounts: dict[str, Any],
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Sync live India-eligible campaigns from contentrewards.com and queue 1 unclipped campaign video."""
+        now = _now_utc()
+        last_sync = _parse_iso(settings.get("last_cr_sync_at"))
+        if force or not last_sync or (now - last_sync) >= timedelta(hours=4):
+            try:
+                from app.content_rewards import sync_live_content_rewards_campaigns
+
+                with self._connect() as db:
+                    sync_live_content_rewards_campaigns(db, limit=15)
+                    db.execute("UPDATE autopilot_settings SET last_cr_sync_at = ? WHERE id = 1", (_now_iso(),))
+            except Exception as sync_exc:
+                log.warning("Auto ContentRewards sync skipped: %s", sync_exc)
+
+        yt_list = accounts.get("youtube_channels") or []
+        dest_yt = self._resolve_dest_youtube_id(
+            explicit_id=str(settings.get("clipping_youtube_id") or "").strip(),
+            is_music=False,
+            yt_list=yt_list,
+            settings=settings,
+        )
+        if not force and dest_yt:
+            cap = int(settings.get("clipping_shorts_per_day") or 5)
+            with self._connect() as db:
+                queued_cnt = db.execute(
+                    """SELECT COUNT(*) FROM scheduled_posts
+                       WHERE created_by = 'autopilot'
+                         AND target_account_id = ?
+                         AND status = 'scheduled'""",
+                    (dest_yt,),
+                ).fetchone()[0]
+            if queued_cnt >= cap:
+                return False
+
+        with self._connect() as db:
+            try:
+                camps = db.execute(
+                    """SELECT * FROM cr_campaigns
+                       WHERE region_eligible = 'india_worldwide'
+                         AND source_url IS NOT NULL
+                         AND TRIM(source_url) != ''
+                       ORDER BY
+                         CASE
+                           WHEN id NOT LIKE 'cr_live_%' AND id NOT IN ('cr_global_podcast_01','cr_gaming_global_02','cr_hindi_finance_03','cr_us_only_example_04') THEN 0
+                           WHEN id LIKE 'cr_live_%' THEN 1
+                           ELSE 2
+                         END ASC,
+                         cpm_usd DESC,
+                         created_at DESC"""
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return False
+
+        tpl = settings.get("clipping_template") or "music_glow"
+        wm_default = settings.get("clipping_watermark") or "@CastVaultHQ · ClipRaag.AI"
+        clips_per_vid = 5 if settings.get("clipping_hourly_mode") else 2
+        for c in camps:
+            camp = dict(c)
+            src_url = str(camp.get("source_url") or "").strip()
+            if not src_url:
+                continue
+            try:
+                res = self.queue_clipping_source(
+                    {
+                        "source_url": src_url,
+                        "title": camp.get("title") or "",
+                        "creator": camp.get("creator") or camp.get("platform_name") or "ContentRewards",
+                        "channel_name": camp.get("creator") or camp.get("title") or "ContentRewards",
+                        "campaign_id": camp.get("id") or "",
+                        "viral_template": tpl,
+                        "max_clips": clips_per_vid if _is_single_video_url(src_url) else 2,
+                        "target_clip_seconds": int(camp.get("target_clip_seconds") or 30),
+                        "min_clip_seconds": int(camp.get("min_seconds") or 15),
+                        "max_clip_seconds": int(camp.get("max_seconds") or 45),
+                        "watermark_text": (str(camp.get("watermark_text") or "").strip() if camp.get("require_watermark") else ""),
+                        "hook_title": str(camp.get("hook_title") or "").strip() if camp.get("require_hook_title") else "",
+                        "required_hashtags": str(camp.get("required_hashtags") or "").strip(),
+                        "required_mention": str(camp.get("required_mention") or "").strip(),
+                        "logo_data_url": str(camp.get("logo_data_url") or ""),
+                        "logo_position": str(camp.get("logo_position") or "top-right"),
+                        "platforms": ["youtube"],
+                        "target_social_id": dest_yt,
+                        "target_instagram_id": str(settings.get("clipping_instagram_id") or "").strip(),
+                    }
+                )
+                if res.get("status") == "queued":
+                    return True
+            except Exception as q_exc:
+                log.warning("Auto ContentRewards campaign %s skipped: %s", camp.get("id"), q_exc)
+                continue
+        return False
+
     def tick(self, force: bool = False) -> dict[str, Any]:
         """Advance pending renders -> scheduled posts and poll due channels when enabled."""
         if not self._tick_lock.acquire(blocking=False):
@@ -846,19 +1517,68 @@ class AutopilotEngine:
 
             now = _now_utc()
             ist_now = now + timedelta(hours=5, minutes=30)
-            if not force and settings.get("night_window_only", True) and not (2 <= ist_now.hour < 4):
+            in_night_window = 2 <= ist_now.hour < 4
+            in_clipping_day_window = (
+                bool(settings.get("clipping_hourly_mode") or settings.get("auto_content_rewards"))
+                and (8 <= ist_now.hour <= 22)
+            )
+            night_only = bool(settings.get("night_window_only", True))
+            if not force and night_only and not in_night_window and not in_clipping_day_window:
                 return {"status": "night_standby", "ist_hour": ist_now.hour, "window": "02:00-04:00 IST"}
+
+            # Protect VPS CPU/RAM: wait until active Autopilot render completes before queuing another
+            if not force:
+                with self._connect() as db:
+                    active_renders = db.execute(
+                        "SELECT COUNT(*) FROM autopilot_runs WHERE status IN ('queued', 'rendering')"
+                    ).fetchone()[0]
+                if active_renders >= 1:
+                    return {"status": "render_busy", "active_renders": int(active_renders)}
 
             interval = timedelta(minutes=settings["poll_interval_minutes"])
             enqueued = 0
             checked = 0
 
-            for ch in self.list_channels():
+            accounts = self.social_publisher.get_accounts_summary() if self.social_publisher else {}
+            yt_list = accounts.get("youtube_channels") or []
+            music_cap = max(1, min(15, int(settings.get("shorts_per_day") or 3)))
+            clip_cap = max(1, min(15, int(settings.get("clipping_shorts_per_day") or 5)))
+
+            # Check least-recently-checked channels first so music and clipping channels rotate fairly
+            ordered_channels = sorted(
+                self.list_channels(),
+                key=lambda c: str(c.get("last_checked_at") or ""),
+            )
+            for ch in ordered_channels:
                 if not ch["enabled"]:
                     continue
-                last_dt = _parse_iso(ch.get("last_checked_at"))
-                if not force and last_dt and (now - last_dt) < interval:
+                is_mus = self._is_music_mode(ch)
+                if not force and night_only and is_mus and not in_night_window:
                     continue
+                if not force and night_only and (not is_mus) and not (in_night_window or in_clipping_day_window):
+                    continue
+                last_dt = _parse_iso(ch.get("last_checked_at"))
+                eff_interval = timedelta(minutes=20) if (not is_mus and settings.get("clipping_hourly_mode")) else interval
+                if not force and last_dt and (now - last_dt) < eff_interval:
+                    continue
+                dest_yt = self._resolve_dest_youtube_id(
+                    explicit_id=str(ch.get("target_social_id") or "").strip(),
+                    is_music=is_mus,
+                    yt_list=yt_list,
+                    settings=settings,
+                )
+                ch_cap = music_cap if is_mus else clip_cap
+                if not force and dest_yt:
+                    with self._connect() as db:
+                        queued_cnt = db.execute(
+                            """SELECT COUNT(*) FROM scheduled_posts
+                               WHERE created_by = 'autopilot'
+                                 AND target_account_id = ?
+                                 AND status = 'scheduled'""",
+                            (dest_yt,),
+                        ).fetchone()[0]
+                    if queued_cnt >= ch_cap:
+                        continue
                 checked += 1
                 try:
                     res = self.run_channel_now(ch["id"])
@@ -869,6 +1589,10 @@ class AutopilotEngine:
                             break
                 except Exception as exc:
                     log.warning("Autopilot channel %s check failed: %s", ch.get("channel_name"), exc)
+
+            if enqueued == 0 and settings.get("auto_content_rewards") and (force or in_night_window or in_clipping_day_window):
+                if self._auto_discover_and_queue_content_rewards(settings, accounts, force=force):
+                    enqueued += 1
 
             with self._connect() as db:
                 db.execute("UPDATE autopilot_settings SET last_tick_at = ? WHERE id = 1", (_now_iso(),))
@@ -938,19 +1662,58 @@ class AutopilotEngine:
         ig_channels = accounts.get("instagram_channels") or []
         yt_by_id = {c.get("id"): c for c in yt_channels}
         ig_by_id = {c.get("id"): c for c in ig_channels}
+        settings = self.get_settings()
         channels = self.list_channels()
         for ch in channels:
-            tid = ch.get("target_social_id") or ""
+            is_mus = self._is_music_mode(ch)
+            ch["channel_mode"] = "music" if is_mus else "clipping"
+            tid = self._resolve_dest_youtube_id(
+                explicit_id=ch.get("target_social_id") or "",
+                is_music=is_mus,
+                yt_list=yt_channels,
+                settings=settings,
+            )
             matched = yt_by_id.get(tid) if tid else next((c for c in yt_channels if c.get("is_default")), None)
             ch["target_social_name"] = (matched or {}).get("account_name") or accounts.get("youtube", {}).get("account_name") or "Default YouTube"
-            ig_tid = ch.get("target_instagram_id") or ""
+            ig_tid = ch.get("target_instagram_id") or ("" if is_mus else settings.get("clipping_instagram_id") or "")
             ig_matched = ig_by_id.get(ig_tid) if ig_tid else next((c for c in ig_channels if c.get("is_default")), None)
             ch["target_instagram_name"] = (ig_matched or {}).get("account_name") or accounts.get("instagram", {}).get("account_name") or "Default Instagram"
+
+        clip_dest_id = self._resolve_dest_youtube_id(
+            explicit_id=settings.get("clipping_youtube_id") or "",
+            is_music=False,
+            yt_list=yt_channels,
+            settings=settings,
+        )
+        clip_dest_ch = yt_by_id.get(clip_dest_id) or {}
+        clip_sched = 0
+        clip_pub = 0
+        if clip_dest_id:
+            with self._connect() as db:
+                try:
+                    clip_sched = db.execute(
+                        "SELECT COUNT(*) FROM scheduled_posts WHERE target_account_id = ? AND status = 'scheduled'",
+                        (clip_dest_id,),
+                    ).fetchone()[0]
+                    clip_pub = db.execute(
+                        "SELECT COUNT(*) FROM scheduled_posts WHERE target_account_id = ? AND status = 'published'",
+                        (clip_dest_id,),
+                    ).fetchone()[0]
+                except sqlite3.OperationalError:
+                    pass
+
         runs = self.list_runs(limit=25)
-        settings = self.get_settings()
 
         return {
             "settings": settings,
+            "clipping": {
+                "dest_youtube_id": clip_dest_id,
+                "dest_youtube_name": clip_dest_ch.get("account_name") or "Drop clipx",
+                "dest_youtube_connected": bool(clip_dest_ch.get("connected")),
+                "watchlist_count": sum(1 for c in channels if c.get("channel_mode") == "clipping" and c.get("enabled")),
+                "scheduled_pending": int(clip_sched),
+                "published_total": int(clip_pub),
+            },
             "revenue": {
                 "estimated_mrr_inr": est_mrr_inr,
                 "active_paid_users": active_paid,

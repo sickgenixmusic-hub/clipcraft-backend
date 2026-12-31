@@ -53,6 +53,7 @@ TWIST_WORDS = {
 
 WEAK_START_WORDS = {
     "and", "so", "then", "but", "because", "however", "uh", "um", "uhh", "umm", "like", "well", "okay", "ok",
+    "anyway", "anyways", "alright", "haan", "acha", "achha",
     "aur", "toh", "phir", "matlab", "lekin", "magar", "kyunki",
     "और", "तो", "फिर", "मतलब", "लेकिन", "मगर", "क्योंकि", "इसलिए", "इसके",
     "અને", "તો", "પછી", "પણ", "કારણ",
@@ -232,9 +233,17 @@ def _build_dialogue_units(raw_segments: list, raw_words: list | None = None, max
         prev_ended = _ends_sentence(prev["text"])
         merged_dur = seg["end"] - prev["start"]
 
-        # Merge if previous clause isn't finished and pause isn't a long scene break
+        # Merge if previous clause isn't finished and pause isn't a long scene break,
+        # but NEVER glue a tiny filler phrase ("so anyway yeah") onto a capitalized hook sentence!
+        prev_toks = _tokenize(prev["text"])
+        prev_is_pure_filler = bool(
+            prev_toks
+            and len(prev_toks) <= 4
+            and all(t in (WEAK_START_WORDS | {"yeah", "yes", "guys", "hey", "hi", "right", "literally", "basically", "honestly", "seriously"}) for t in prev_toks)
+            and seg["text"][0:1].isupper()
+        )
         should_merge = False
-        if not prev_ended and merged_dur <= max_unit_sec:
+        if not prev_ended and not prev_is_pure_filler and merged_dur <= max_unit_sec:
             if _ends_incomplete_clause(prev["text"]) or _starts_continuation(seg["text"]):
                 should_merge = gap < 2.2
             else:
@@ -245,7 +254,7 @@ def _build_dialogue_units(raw_segments: list, raw_words: list | None = None, max
             prev["text"] = f"{prev['text']} {seg['text']}".strip()
             prev["clean_end"] = _ends_sentence(prev["text"])
         else:
-            clean_start = prev_ended or gap >= 1.35
+            clean_start = prev_ended or prev_is_pure_filler or gap >= 1.35
             units.append({
                 "start": seg["start"],
                 "end": seg["end"],
@@ -349,7 +358,7 @@ def _snap_to_segment_bounds(
             for seg in segments
         ]
 
-    # Prefer snapping start to a clean sentence/turn start within 10s
+    # Prefer snapping start to a clean sentence/turn start within 10s (avoid weak filler starts!)
     best_start = None
     best_start_score = float("inf")
     for u in dialogues:
@@ -357,7 +366,9 @@ def _snap_to_segment_bounds(
         dist = abs(s - target_start)
         if dist > 10.0:
             continue
-        penalty = 0.0 if u.get("clean_start") else 3.0
+        toks = _tokenize(u.get("text") or "")
+        starts_weak = bool(toks and toks[0] in WEAK_START_WORDS)
+        penalty = (0.0 if u.get("clean_start") else 6.0) + (2.5 if starts_weak else 0.0)
         # Slightly prefer moving earlier to include the full opening sentence over cutting into it
         bias = 0.0 if s <= target_start + 0.5 else 0.8
         score = dist + penalty + bias
@@ -368,36 +379,47 @@ def _snap_to_segment_bounds(
     if best_start is None:
         best_start = target_start
 
-    # Snap end to a clean sentence end; allow slight overflow past max_len (+6s) to finish dialogue
-    soft_max = (max_len + 6.0) if max_len and max_len >= 10.0 else 0.0
+    # Snap end strictly to a clean completed sentence end; never stop mid-clause!
+    soft_max = (max_len + 10.0) if max_len and max_len >= 10.0 else 0.0
     best_end = None
     best_end_score = float("inf")
     for u in dialogues:
         e = float(u["end"])
-        if e - best_start < max(6.0, min_len * 0.75):
+        if e - best_start < max(6.0, min_len * 0.72):
             continue
         if soft_max and (e - best_start) > soft_max:
             continue
         dist = abs(e - target_end)
-        if dist > 12.0:
+        if dist > 14.0:
             continue
-        penalty = 0.0 if u.get("clean_end") else 3.5
+        incomplete = _ends_incomplete_clause(u.get("text") or "")
+        penalty = (0.0 if (u.get("clean_end") and not incomplete) else (9.5 if incomplete else 4.5))
         # Prefer extending slightly to finish the sentence rather than stopping early
         bias = 0.0 if e >= target_end - 0.4 else 0.9
         if e - best_start < min_len:
             penalty += 2.5
+        if soft_max and (e - best_start) > (max_len + 2.0):
+            penalty += 1.5
         score = dist + penalty + bias
         if score < best_end_score:
             best_end_score = score
             best_end = e
 
     if best_end is None:
-        # Fallback: pick the end of whichever dialogue unit straddles target_end
-        covering = [u for u in dialogues if u["end"] > best_start + 6.0 and u["start"] <= target_end + 4.0]
-        if covering:
-            best_end = float(covering[-1]["end"])
+        # Fallback: pick the latest clean completed sentence end around target_end before accepting raw unit end
+        clean_cov = [
+            u for u in dialogues
+            if u["end"] > best_start + 6.0
+            and (not soft_max or (u["end"] - best_start) <= soft_max)
+            and u["start"] <= target_end + 8.0
+            and u.get("clean_end")
+            and not _ends_incomplete_clause(u.get("text") or "")
+        ]
+        if clean_cov:
+            best_end = float(clean_cov[-1]["end"])
         else:
-            best_end = target_end
+            covering = [u for u in dialogues if u["end"] > best_start + 6.0 and u["start"] <= target_end + 4.0]
+            best_end = float(covering[-1]["end"]) if covering else target_end
 
     if best_end <= best_start + 5.0:
         return round(target_start, 2), round(target_end, 2)
@@ -537,7 +559,9 @@ def _curate_with_gemini(
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.35},
     }
     env_model = (os.environ.get("GEMINI_MODEL") or "").strip()
-    model_candidates = [m for m in [env_model, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"] if m]
+    model_candidates = [
+        m for m in [env_model, "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite"] if m
+    ]
     picks = None
     for gemini_model in model_candidates:
         req = UrlRequest(
@@ -547,7 +571,7 @@ def _curate_with_gemini(
             method="POST",
         )
         try:
-            with urlopen(req, timeout=12) as resp:
+            with urlopen(req, timeout=30) as resp:
                 payload = json.load(resp)
             raw = payload["candidates"][0]["content"]["parts"][0]["text"].strip()
             cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
@@ -756,7 +780,23 @@ def detect_highlights(
     raw_words = transcript.get("words", [])
     units = _build_dialogue_units(raw_segments, raw_words)
 
-    # 1. Prefer YouTube Most-Replayed heatmap when strong viewer replay spikes exist
+    # 1. Prefer Gemini AI Viral Hook Curator FIRST (using heatmap Most-Replayed peaks + audio spikes as hook signals!)
+    if len(units) >= 2 and os.environ.get("CLIPCRAFT_DISABLE_LLM_HOOKS", "") != "1":
+        llm_picks = _curate_with_gemini(
+            units,
+            max_highlights=max_highlights,
+            target_duration=target_duration,
+            heatmap=heatmap,
+            duration=duration,
+            exclude_ranges=exclude_ranges,
+            audio_peaks=audio_peaks,
+            min_duration=min_duration,
+            max_duration=max_duration,
+        )
+        if llm_picks:
+            return llm_picks
+
+    # 2. Fallback to YouTube Most-Replayed heatmap (snapped strictly to clean sentence boundaries)
     has_strong_heatmap = bool(
         isinstance(heatmap, list)
         and heatmap
@@ -777,22 +817,6 @@ def detect_highlights(
         )
         if heatmap_picks:
             return heatmap_picks
-
-    # 2. Prefer Gemini AI Viral Hook Curator when transcript + API key are available
-    if len(units) >= 2 and os.environ.get("CLIPCRAFT_DISABLE_LLM_HOOKS", "") != "1":
-        llm_picks = _curate_with_gemini(
-            units,
-            max_highlights=max_highlights,
-            target_duration=target_duration,
-            heatmap=heatmap,
-            duration=duration,
-            exclude_ranges=exclude_ranges,
-            audio_peaks=audio_peaks,
-            min_duration=min_duration,
-            max_duration=max_duration,
-        )
-        if llm_picks:
-            return llm_picks
 
     # 3. Fallback to weaker YouTube heatmap if available
     if heatmap:

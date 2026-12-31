@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -159,6 +159,10 @@ class SocialPublisher:
             self._ensure_column(db, "scheduled_posts", "media_path", "TEXT DEFAULT ''")
             self._ensure_column(db, "scheduled_posts", "thumbnail_path", "TEXT DEFAULT ''")
             self._ensure_column(db, "scheduled_posts", "publish_at", "TEXT DEFAULT ''")
+            self._ensure_column(db, "scheduled_posts", "first_comment", "TEXT DEFAULT ''")
+            self._ensure_column(db, "scheduled_posts", "playlist_name", "TEXT DEFAULT ''")
+            self._ensure_column(db, "scheduled_posts", "comment_posted", "INTEGER DEFAULT 0")
+            self._ensure_column(db, "scheduled_posts", "default_language", "TEXT DEFAULT ''")
 
             existing_channels = db.execute("SELECT COUNT(*) FROM social_channels").fetchone()[0]
             if existing_channels == 0:
@@ -217,6 +221,7 @@ class SocialPublisher:
                     ).fetchall()
                 for row in due:
                     self._execute_scheduled_row(dict(row))
+                self._flush_pending_youtube_comments()
             except Exception as exc:
                 log.warning("Social scheduler loop error: %s", exc)
             self._stop_event.wait(20.0)
@@ -552,7 +557,11 @@ class SocialPublisher:
                 "client_id": client_id,
                 "redirect_uri": redirect_uri,
                 "response_type": "code",
-                "scope": "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly",
+                "scope": (
+                    "https://www.googleapis.com/auth/youtube.upload "
+                    "https://www.googleapis.com/auth/youtube.readonly "
+                    "https://www.googleapis.com/auth/youtube.force-ssl"
+                ),
                 "access_type": "offline",
                 "prompt": "select_account consent",
                 "state": state,
@@ -613,12 +622,11 @@ class SocialPublisher:
                     if items:
                         channel_id = items[0].get("id", "")
                         channel_title = items[0].get("snippet", {}).get("title") or channel_title
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("YouTube channel profile fetch failed: %s", exc)
 
             return self.save_account(
                 "youtube",
-                target_id=target_id,
                 account_name=channel_title,
                 account_id=channel_id,
                 client_id=client_id,
@@ -661,8 +669,8 @@ class SocialPublisher:
                         ig_id = ig_acc.get("id", "")
                         ig_username = ig_acc.get("username") or ig_username
                         break
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("Instagram page lookup failed: %s", exc)
 
             return self.save_account(
                 "instagram",
@@ -687,11 +695,10 @@ class SocialPublisher:
                 return candidate
         return None
 
-    def _publish_youtube(self, row: dict[str, Any], acc: dict[str, Any], clip_path: Path) -> str:
+    def _build_youtube_client(self, acc: dict[str, Any]) -> Any:
         from google.oauth2.credentials import Credentials
         from google.auth.transport.requests import Request as GoogleAuthRequest
         from googleapiclient.discovery import build
-        from googleapiclient.http import MediaFileUpload
 
         access_token = (acc.get("access_token") or "").strip()
         refresh_token = (acc.get("refresh_token") or "").strip()
@@ -707,7 +714,6 @@ class SocialPublisher:
             token_uri="https://oauth2.googleapis.com/token",
             client_id=client_id or None,
             client_secret=client_secret or None,
-            scopes=["https://www.googleapis.com/auth/youtube.upload"],
         )
         if (not creds.valid) and creds.refresh_token:
             creds.refresh(GoogleAuthRequest())
@@ -716,8 +722,110 @@ class SocialPublisher:
                 target_id=str(acc.get("id") or ""),
                 access_token=creds.token or "",
             )
+        return build("youtube", "v3", credentials=creds)
 
-        youtube = build("youtube", "v3", credentials=creds)
+    def _attach_youtube_playlist(self, youtube: Any, vid_id: str, playlist_name: str) -> None:
+        title = (playlist_name or "").strip()[:120]
+        if not title or not vid_id:
+            return
+        try:
+            pl_id = ""
+            res = youtube.playlists().list(part="snippet", mine=True, maxResults=50).execute()
+            for item in res.get("items") or []:
+                snip = item.get("snippet") or {}
+                if str(snip.get("title") or "").strip().lower() == title.lower():
+                    pl_id = str(item.get("id") or "")
+                    break
+            if not pl_id:
+                created = youtube.playlists().insert(
+                    part="snippet,status",
+                    body={"snippet": {"title": title}, "status": {"privacyStatus": "public"}},
+                ).execute()
+                pl_id = str(created.get("id") or "")
+            if pl_id:
+                youtube.playlistItems().insert(
+                    part="snippet",
+                    body={
+                        "snippet": {
+                            "playlistId": pl_id,
+                            "resourceId": {"kind": "youtube#video", "videoId": vid_id},
+                        }
+                    },
+                ).execute()
+        except Exception as exc:
+            log.info("YouTube playlist attach skipped (%s -> %s): %s", vid_id, title, exc)
+
+    def _post_youtube_comment(self, youtube: Any, vid_id: str, comment_text: str) -> str:
+        """Post top-level comment on a public YouTube video. Returns 'ok', 'retry', or 'skip'."""
+        txt = (comment_text or "").strip()[:1500]
+        if not txt or not vid_id:
+            return "skip"
+        try:
+            youtube.commentThreads().insert(
+                part="snippet",
+                body={
+                    "snippet": {
+                        "videoId": vid_id,
+                        "topLevelComment": {"snippet": {"textOriginal": txt}},
+                    }
+                },
+            ).execute()
+            return "ok"
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "insufficient" in msg or "forbidden" in msg or "scope" in msg or "401" in msg:
+                log.info("YouTube auto-comment skipped (%s — reconnect YouTube for youtube.force-ssl): %s", vid_id, exc)
+                return "skip"
+            log.info("YouTube auto-comment deferred (%s): %s", vid_id, exc)
+            return "retry"
+
+    def _flush_pending_youtube_comments(self) -> None:
+        now = datetime.now(timezone.utc)
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT * FROM scheduled_posts
+                   WHERE platform = 'youtube'
+                     AND status = 'published'
+                     AND COALESCE(comment_posted, 0) = 0
+                     AND COALESCE(first_comment, '') != ''
+                     AND COALESCE(published_url, '') != ''
+                   ORDER BY updated_at ASC LIMIT 5"""
+            ).fetchall()
+        for r in rows:
+            row = dict(r)
+            pub_raw = (row.get("publish_at") or "").strip()
+            if pub_raw:
+                try:
+                    dt_pub = datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+                    if dt_pub.tzinfo is None:
+                        dt_pub = dt_pub.replace(tzinfo=timezone.utc)
+                    if dt_pub + timedelta(minutes=1) > now:
+                        continue
+                except Exception:
+                    pass
+            m_vid = re.search(r"(?:v=|/shorts/)([A-Za-z0-9_-]{6,})", str(row.get("published_url") or ""))
+            if not m_vid:
+                with self._connect() as db:
+                    db.execute("UPDATE scheduled_posts SET comment_posted = -1 WHERE id = ?", (row["id"],))
+                continue
+            try:
+                with self._connect() as db:
+                    acc = self._resolve_channel_row(db, "youtube", target_id=(row.get("target_account_id") or "").strip())
+                youtube = self._build_youtube_client(acc)
+                res = self._post_youtube_comment(youtube, m_vid.group(1), str(row.get("first_comment") or ""))
+                if res in ("ok", "skip"):
+                    with self._connect() as db:
+                        db.execute(
+                            "UPDATE scheduled_posts SET comment_posted = ? WHERE id = ?",
+                            (1 if res == "ok" else -1, row["id"]),
+                        )
+            except Exception as exc:
+                log.info("Deferred comment check skipped for %s: %s", row["id"], exc)
+
+    def _publish_youtube(self, row: dict[str, Any], acc: dict[str, Any], clip_path: Path) -> str:
+        from googleapiclient.http import MediaFileUpload
+
+        youtube = self._build_youtube_client(acc)
         tags = json.loads(row.get("tags_json") or "[]")
         hashtags = (row.get("hashtags") or "").strip()
         desc = (row.get("description") or "").strip()
@@ -743,15 +851,20 @@ class SocialPublisher:
                 if dt_pub > datetime.now(timezone.utc) + timedelta(minutes=2):
                     status_body["privacyStatus"] = "private"
                     status_body["publishAt"] = dt_pub.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("Invalid publish_at %r: %s", pub_at_raw, exc)
+        snippet_body: dict[str, Any] = {
+            "title": title[:100],
+            "description": desc[:5000],
+            "tags": [str(t)[:40] for t in tags[:15]],
+            "categoryId": row.get("category_id") or default_cat,
+        }
+        def_lang = str(row.get("default_language") or "").strip().lower()
+        if def_lang in ("en", "hi", "gu"):
+            snippet_body["defaultLanguage"] = def_lang
+            snippet_body["defaultAudioLanguage"] = def_lang
         body = {
-            "snippet": {
-                "title": title[:100],
-                "description": desc[:5000],
-                "tags": [str(t)[:40] for t in tags[:15]],
-                "categoryId": row.get("category_id") or default_cat,
-            },
+            "snippet": snippet_body,
             "status": status_body,
         }
         chunk_bytes = 8 * 1024 * 1024 if is_long else -1
@@ -771,6 +884,18 @@ class SocialPublisher:
                 log.warning("Custom thumbnail upload skipped (%s): %s", vid_id, thumb_exc)
         if not vid_id:
             return ""
+        pl_name = (row.get("playlist_name") or "").strip()
+        if pl_name:
+            self._attach_youtube_playlist(youtube, vid_id, pl_name)
+        first_comment = (row.get("first_comment") or "").strip()
+        if first_comment and status_body.get("privacyStatus") == "public":
+            c_res = self._post_youtube_comment(youtube, vid_id, first_comment)
+            if c_res in ("ok", "skip"):
+                with self._connect() as db:
+                    db.execute(
+                        "UPDATE scheduled_posts SET comment_posted = ? WHERE id = ?",
+                        (1 if c_res == "ok" else -1, row["id"]),
+                    )
         return f"https://www.youtube.com/watch?v={vid_id}" if is_long else f"https://youtube.com/shorts/{vid_id}"
 
     def _publish_instagram(self, row: dict[str, Any], acc: dict[str, Any], public_base_url: str = "") -> str:
@@ -837,16 +962,26 @@ class SocialPublisher:
             raise RuntimeError(f"Instagram publish failed: {err_msg}")
         return f"https://www.instagram.com/reel/{pub_data['id']}/"
 
-    def count_youtube_uploads_for_date(self, utc_date_prefix: str) -> int:
+    def count_youtube_uploads_for_date(self, utc_date_prefix: str, target_account_id: str = "") -> int:
         """Count scheduled or published YouTube posts for a YYYY-MM-DD date to protect daily API quota."""
         with self._connect() as db:
-            row = db.execute(
-                """SELECT COUNT(*) FROM scheduled_posts
-                   WHERE platform = 'youtube'
-                     AND status IN ('scheduled', 'publishing', 'published')
-                     AND substr(scheduled_at, 1, 10) = ?""",
-                (utc_date_prefix[:10],),
-            ).fetchone()
+            if target_account_id:
+                row = db.execute(
+                    """SELECT COUNT(*) FROM scheduled_posts
+                       WHERE platform = 'youtube'
+                         AND target_account_id = ?
+                         AND status IN ('scheduled', 'publishing', 'published')
+                         AND substr(scheduled_at, 1, 10) = ?""",
+                    (target_account_id.strip(), utc_date_prefix[:10]),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    """SELECT COUNT(*) FROM scheduled_posts
+                       WHERE platform = 'youtube'
+                         AND status IN ('scheduled', 'publishing', 'published')
+                         AND substr(scheduled_at, 1, 10) = ?""",
+                    (utc_date_prefix[:10],),
+                ).fetchone()
         return int(row[0] if row else 0)
 
     def _execute_scheduled_row(self, row: dict[str, Any], public_base_url: str = "") -> dict[str, Any]:
@@ -917,6 +1052,9 @@ class SocialPublisher:
         media_path: str = "",
         thumbnail_path: str = "",
         publish_at: str = "",
+        first_comment: str = "",
+        playlist_name: str = "",
+        default_language: str = "",
     ) -> list[dict[str, Any]]:
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
@@ -950,8 +1088,8 @@ class SocialPublisher:
                            tags_json, hashtags, instagram_caption, privacy_status,
                            category_id, scheduled_at, status, created_by,
                            target_account_id, target_account_name,
-                           post_type, media_path, thumbnail_path, publish_at, created_at, updated_at
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           post_type, media_path, thumbnail_path, publish_at, first_comment, playlist_name, default_language, created_at, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         post_id,
                         job_id,
@@ -972,6 +1110,9 @@ class SocialPublisher:
                         media_path[:400],
                         thumbnail_path[:400],
                         (publish_at or "").strip()[:64],
+                        (first_comment or "").strip()[:1500],
+                        (playlist_name or "").strip()[:120],
+                        (default_language or "").strip().lower()[:8],
                         now_iso,
                         now_iso,
                     ),

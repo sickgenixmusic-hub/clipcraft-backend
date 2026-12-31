@@ -14,6 +14,7 @@ import logging
 
 import re
 import html
+import textwrap
 
 import signal
 import subprocess
@@ -62,7 +63,13 @@ from app.auto_edit import (
 )
 from app.social_publisher import SocialPublisher
 from app.autopilot import AutopilotEngine
-from app.music_visuals import detect_music_emotion, render_music_visual_short
+from app.music_visuals import (
+    build_music_glow_clipping_overlay_png,
+    detect_music_emotion,
+    devanagari_to_roman,
+    render_music_visual_short,
+    transcribe_roman_hindi_lyrics,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -152,8 +159,9 @@ async def rate_limit_and_metrics_middleware(request: Request, call_next):
     if not path.startswith("/api/"):
         return await call_next(request)
 
-    # Record traffic visit for live analytics
-    job_queue.record_visit()
+    # Record traffic visit for live analytics (exclude admin polling & analytics beacon)
+    if not path.startswith("/api/admin/") and path != "/api/analytics/visit":
+        job_queue.record_visit()
 
     # Rate limiting for API protection
     client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "127.0.0.1")
@@ -277,7 +285,7 @@ class VideoRequest(BaseModel):
     caption_size: Literal["small", "medium", "large", "xlarge"] = "medium"
     caption_uppercase: bool = True
     caption_offset_sec: float = Field(default=0.0, ge=-1.5, le=1.5)
-    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema"] = "none"
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema", "music_glow"] = "none"
     ultra_quality: bool = False
     auto_silence_cut: bool = False
     voice_boost: bool = False
@@ -609,6 +617,7 @@ def make_karaoke_ass(
     max_words_per_group: int = 3,
     custom_margin_v: int | None = None,
     editorial_duo: bool = False,
+    colorful_music: bool = False,
 ) -> bool:
     """Build timed ASS captions with enlarged fonts, solid drop shadows, and progressive word-synced typing."""
     shift = max(-1.5, min(1.5, float(caption_offset_sec or 0.0)))
@@ -752,9 +761,11 @@ def make_karaoke_ass(
         if watermark_top_center
         else f"Style: Watermark,{font},26,&H40FFFFFF,&H00FFFFFF,&H00000000,&H85000000,-1,0,0,0,100,100,0,0,1,2.5,1,9,24,24,28,1"
     )
-    k_bold = 0 if caption_style == "Minimal Style" else -1
-    k_outline = 1.6 if caption_style == "Minimal Style" else (2.5 if editorial_duo else 9.0)
-    k_shadow = 3.2 if caption_style == "Minimal Style" else (4.5 if editorial_duo else 4.0)
+    k_bold = -1 if colorful_music else (0 if caption_style == "Minimal Style" else -1)
+    k_outline = 2.6 if colorful_music else (1.6 if caption_style == "Minimal Style" else (2.5 if editorial_duo else (3.6 if play_w >= 1000 else 9.0)))
+    k_shadow = 2.4 if colorful_music else (3.2 if caption_style == "Minimal Style" else (4.5 if editorial_duo else (2.6 if play_w >= 1000 else 4.0)))
+    k_spacing = 0 if has_indic else 1.5
+    ed_spacing = 0 if has_indic else 1.0
     serif_font = "DejaVu Serif" if has_indic is False else font
     ed_size = max(40, round(font_size * 0.72))
     header = f"""[Script Info]
@@ -766,8 +777,8 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Karaoke,{font},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&HB0000000,{k_bold},0,0,0,100,100,1.5,0,1,{k_outline},{k_shadow},{alignment},36,36,{margin_v},1
-Style: EditorialSerif,{serif_font},{ed_size},&H0015CCFA,&H00FFFFFF,&H00000000,&HB0000000,0,-1,0,0,100,100,1.0,0,1,2.2,4.0,{alignment},36,36,{margin_v},1
+Style: Karaoke,{font},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&HB0000000,{k_bold},0,0,0,100,100,{k_spacing},0,1,{k_outline},{k_shadow},{alignment},36,36,{margin_v},1
+Style: EditorialSerif,{serif_font},{ed_size},&H0015CCFA,&H00FFFFFF,&H00000000,&HB0000000,0,-1,0,0,100,100,{ed_spacing},0,1,2.2,4.0,{alignment},36,36,{margin_v},1
 {hook_style_line}
 {wm_style}
 
@@ -813,10 +824,32 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     highlight_color = highlight_colors.get(caption_style)
 
     base_tag = f"{{{pos_override_tag}{slant_tag}}}" if (pos_override_tag or slant_tag) else ""
-    events = [
-        f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Karaoke,,0,0,0,,{base_tag}{animation}{ass_escape(text.upper() if caption_uppercase else text)}"
-        for start, end, text in segments
-    ]
+    wrap_w = (30 if play_w >= 1000 else 24) if colorful_music else ((42 if play_w > play_h else 18) if caption_uppercase else (48 if play_w > play_h else 22))
+    music_palette = ("&H0015CCFA&", "&H00F8BD38&", "&H008571FB&", "&H0099D334&")
+    events = []
+    for si, (start, end, text) in enumerate(segments):
+        disp_txt = text.upper() if caption_uppercase else text
+        lines = textwrap.wrap(disp_txt, width=wrap_w)[:3] or [disp_txt]
+        if colorful_music:
+            acc_clr = music_palette[si % len(music_palette)]
+            colored_lines = []
+            for li, ln in enumerate(lines):
+                w_list = ln.split()
+                if len(w_list) >= 2:
+                    # Highlight focal word(s) in vibrant gold/cyan/pink/mint alongside crisp white
+                    hl_idx = len(w_list) - 1 if li % 2 == 0 else 0
+                    styled = [
+                        (f"{{\\1c{acc_clr}}}{ass_escape(w)}{{\\1c&H00FFFFFF&}}" if wi == hl_idx else ass_escape(w))
+                        for wi, w in enumerate(w_list)
+                    ]
+                    colored_lines.append(" ".join(styled))
+                else:
+                    c_line = acc_clr if li % 2 == 1 else "&H00FFFFFF&"
+                    colored_lines.append(f"{{\\1c{c_line}}}{ass_escape(ln)}")
+            body = r"\N".join(colored_lines)
+        else:
+            body = r"\N".join(ass_escape(ln) for ln in lines)
+        events.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Karaoke,,0,0,0,,{base_tag}{animation}{body}")
     for gi, group in enumerate(groups):
         group_start = group[0][0]
         group_end = max(w[1] for w in group)
@@ -887,9 +920,13 @@ def ffmpeg_filter_path(path: Path) -> str:
     return str(path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
+import secrets
 # Google ID tokens are verified server-side; no OAuth client secret is required.
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "87578461913-lp2mfk7l09robvhh1m8isdssat7af06t.apps.googleusercontent.com").strip()
-SESSION_SECRET = os.environ.get("CLIPCRAFT_SESSION_SECRET", "clipcraft-production-secure-session-key-2026-secret-token-v1").strip()
+SESSION_SECRET = os.environ.get("CLIPCRAFT_SESSION_SECRET", "").strip()
+if len(SESSION_SECRET) < 32:
+    SESSION_SECRET = secrets.token_hex(32)
+    log.warning("CLIPCRAFT_SESSION_SECRET missing or <32 chars; using ephemeral random secret for this process.")
 SESSION_COOKIE = "clipcraft_session"
 
 
@@ -927,9 +964,13 @@ def current_user(request: Request) -> dict:
     if admin_key and ADMIN_SECRET_KEY and hmac.compare_digest(admin_key, ADMIN_SECRET_KEY):
         return {"sub": "admin_key", "email": _owner_email() or "admin@local", "name": "System Admin", "role": "owner"}
 
-    # Seamless Guest fallback for local testing & instant creation
-    client_ip = getattr(getattr(request, "client", None), "host", "127.0.0.1")
-    if client_ip in ("127.0.0.1", "localhost", "::1", "testclient") or os.environ.get("ALLOW_GUEST_CLIPPING", "1") == "1":
+    # Seamless Guest fallback for local testing & instant creation (uses forwarded client IP behind proxy)
+    forwarded_ip = (
+        request.headers.get("cf-connecting-ip", "").strip()
+        or request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    )
+    client_ip = forwarded_ip or getattr(getattr(request, "client", None), "host", "127.0.0.1")
+    if client_ip in ("127.0.0.1", "localhost", "::1", "testclient") or os.environ.get("ALLOW_GUEST_CLIPPING", "0") == "1":
         guest_hash = hashlib.md5((client_ip or "local").encode()).hexdigest()[:12]
         return {
             "sub": f"guest_{guest_hash}",
@@ -956,21 +997,29 @@ def _autopilot_enqueue_job(cfg: dict) -> str:
     """Enqueue an automated background render job under the owner identity."""
     job_id = uuid.uuid4().hex
     owner_user = {"sub": "admin_key", "email": _owner_email(), "name": "Autopilot", "role": "owner"}
-    tpl = cfg.get("viral_template") if cfg.get("viral_template") in ("none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema") else "rounded_cinema"
-    is_clean_viral = tpl in ("clipx_hd", "viral_hook", "rounded_cinema")
+    tpl = cfg.get("viral_template") if cfg.get("viral_template") in ("none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema", "music_glow") else "music_glow"
+    is_clean_viral = tpl in ("clipx_hd", "viral_hook", "rounded_cinema", "music_glow")
+    auto_silence_cut = bool(cfg.get("auto_silence_cut", True))
+    hook_title_val = str(cfg.get("hook_title") or "").strip() or None
     req = VideoRequest(
         url=str(cfg.get("url") or "").strip(),
         framing="smart",
         quality="high",
+        processing_mode="clipping" if auto_silence_cut else "music",
         max_clips=max(1, min(5, int(cfg.get("max_clips") or 2))),
         target_clip_seconds=max(15, min(60, int(cfg.get("target_clip_seconds") or 35))),
+        min_clip_seconds=max(0, min(60, int(cfg.get("min_clip_seconds") or 0))),
+        max_clip_seconds=max(0, min(90, int(cfg.get("max_clip_seconds") or 0))),
         viral_template=tpl,
         ultra_quality=bool(cfg.get("ultra_quality", True)),
-        auto_silence_cut=bool(cfg.get("auto_silence_cut", True)),
+        auto_silence_cut=auto_silence_cut,
         voice_boost=bool(cfg.get("voice_boost", True)),
         caption_size=cfg.get("caption_size") if cfg.get("caption_size") in ("small", "medium", "large", "xlarge") else "large",
-        watermark_text=str(cfg.get("watermark_text") or "@clipraag_ai")[:48],
-        show_hook_title=(tpl == "viral_hook"),
+        watermark_text=str(cfg.get("watermark_text") if cfg.get("watermark_text") is not None else "@clipraag_ai")[:48],
+        hook_title=hook_title_val,
+        show_hook_title=(tpl in ("viral_hook", "pro_cinema", "glass_tweet", "music_glow") or bool(hook_title_val)),
+        logo_data_url=str(cfg.get("logo_data_url") or "") or None,
+        logo_position=cfg.get("logo_position") if cfg.get("logo_position") in ("top-right", "top-left", "bottom-right", "bottom-left", "custom") else "top-right",
         progress_bar=not is_clean_viral,
         caption_pill=False if is_clean_viral else True,
         rhythm_zoom=True,
@@ -1049,7 +1098,9 @@ def _check_account_access(user: dict) -> None:
             raise HTTPException(403, "This account's access is disabled")
 
 
-ADMIN_SECRET_KEY = os.environ.get("ADMIN_SECRET_KEY", "clipcraft-admin-2026").strip()
+ADMIN_SECRET_KEY = os.environ.get("ADMIN_SECRET_KEY", "").strip()
+if not ADMIN_SECRET_KEY:
+    log.warning("ADMIN_SECRET_KEY is not set; admin passkey login is disabled until configured in .env.")
 
 def admin_user(request: Request) -> dict:
     admin_key = request.headers.get("x-admin-key", "").strip()
@@ -1075,7 +1126,7 @@ def admin_user(request: Request) -> dict:
 
 
 from app.content_rewards import create_content_rewards_router
-app.include_router(create_content_rewards_router(_plan_connection, current_user, admin_user))
+app.include_router(create_content_rewards_router(_plan_connection, current_user, admin_user, autopilot_engine=autopilot_engine))
 
 from app.acapella import AcapellaEngine, create_acapella_router
 acapella_engine = AcapellaEngine(
@@ -1088,9 +1139,11 @@ acapella_engine = AcapellaEngine(
 app.include_router(create_acapella_router(acapella_engine, current_user, valid_video_url))
 
 from app.longform_engine import LongFormEngine, create_longform_router
+from app.toon3d_router import create_toon3d_router
 longform_engine = LongFormEngine(PLAN_DB, JOBS, social_publisher=social_publisher)
 longform_engine.start()
 app.include_router(create_longform_router(longform_engine, admin_user))
+app.include_router(create_toon3d_router(admin_user))
 
 
 class UserAccessChange(BaseModel):
@@ -1215,11 +1268,37 @@ def verify_admin_auth(request: Request, body: AdminVerifyRequest = AdminVerifyRe
     key = body.admin_key.strip()
     if key and ADMIN_SECRET_KEY and hmac.compare_digest(key, ADMIN_SECRET_KEY):
         res = Response(content=json.dumps({"authenticated": True, "method": "passkey", "name": "System Admin"}), media_type="application/json")
-        res.set_cookie("clipcraft_admin_key", key, httponly=True, samesite="lax", max_age=86400 * 7)
+        cookie_samesite = os.environ.get("CLIPCRAFT_COOKIE_SAMESITE", "none" if os.environ.get("RENDER") else "lax").lower()
+        cookie_secure = os.environ.get("CLIPCRAFT_COOKIE_SECURE", "1" if (os.environ.get("RENDER") or cookie_samesite == "none") else "0") == "1"
+        if cookie_samesite == "none":
+            cookie_secure = True
+        res.set_cookie("clipcraft_admin_key", key, httponly=True, secure=cookie_secure, samesite=cookie_samesite, max_age=86400 * 7)
         return res
 
     user = admin_user(request)
     return {"authenticated": True, "method": "session", "user": user}
+
+
+class VisitEvent(BaseModel):
+    path: str = Field(default="/", max_length=200)
+    referrer: str = Field(default="", max_length=500)
+
+
+@app.post("/api/analytics/visit")
+def track_site_visit(request: Request, body: VisitEvent = VisitEvent()):
+    client_ip = (
+        request.headers.get("cf-connecting-ip")
+        or request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        or (request.client.host if request.client else "127.0.0.1")
+    )
+    ua = request.headers.get("user-agent", "")
+    job_queue.record_pageview(
+        path=body.path,
+        referrer=body.referrer,
+        client_ip=client_ip,
+        user_agent=ua,
+    )
+    return {"ok": True}
 
 
 @app.get("/api/admin/metrics")
@@ -1373,15 +1452,18 @@ class UpgradePlanRequest(BaseModel):
 
 @app.post("/api/account/upgrade")
 def self_upgrade_plan(body: UpgradePlanRequest, user: dict = Depends(current_user)):
+    """Record manual UPI/transfer upgrade claims as pending verification (never auto-activates unpaid plans)."""
     user_id = user["sub"]
     plan = body.plan if body.plan in PLAN_LIMITS else "starter"
     default_inr = {"mini": 299, "music_pro": 499, "starter": 599, "pro": 1199, "scale": 1499}
     default_usd = {"mini": 4, "music_pro": 6, "starter": 7, "pro": 14, "scale": 19}
-    expiry = (datetime.now(timezone.utc) + timedelta(days=body.days)).isoformat()
     now_iso = datetime.now(timezone.utc).isoformat()
     inv_id = f"INV-{datetime.now(timezone.utc).year}-CR-{uuid.uuid4().hex[:6].upper()}"
     user_email = user.get("email", "")
     fallback_amount = default_usd.get(plan, 7) if body.currency == "USD" else default_inr.get(plan, 599)
+    utr_clean = (body.utr or "").strip()
+    if not utr_clean or utr_clean.upper() == "N/A":
+        raise HTTPException(400, "Valid payment reference / UTR is required. Use Razorpay checkout for instant activation.")
     with _plan_connection() as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS payment_receipts (
@@ -1395,15 +1477,21 @@ def self_upgrade_plan(body: UpgradePlanRequest, user: dict = Depends(current_use
                 created_at TEXT NOT NULL
             )
         """)
+        cols = {r[1] for r in db.execute("PRAGMA table_info(payment_receipts)").fetchall()}
+        if "status" not in cols:
+            db.execute("ALTER TABLE payment_receipts ADD COLUMN status TEXT NOT NULL DEFAULT 'pending_verification'")
         db.execute("""
-            INSERT INTO accounts (user_id, plan, pro_until) VALUES (?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan, pro_until=excluded.pro_until
-        """, (user_id, plan, expiry))
-        db.execute("""
-            INSERT OR REPLACE INTO payment_receipts (invoice_id, user_id, email, plan, amount, utr, upi_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (inv_id, user_id, user_email, plan, body.amount or fallback_amount, body.utr or "N/A", body.upi_id or body.payment_method or "bhaveshbaria5223@oksbi", now_iso))
-    return {"status": "ok", "plan": plan, "currency": body.currency, "expires_at": expiry, "user_id": user_id, "invoice_id": inv_id}
+            INSERT OR REPLACE INTO payment_receipts (invoice_id, user_id, email, plan, amount, utr, upi_id, created_at, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_verification')
+        """, (inv_id, user_id, user_email, plan, body.amount or fallback_amount, utr_clean[:80], body.upi_id or body.payment_method or "upi_manual", now_iso))
+    return {
+        "status": "pending_verification",
+        "message": "Payment reference submitted. Your plan will activate once verified by admin or Razorpay.",
+        "plan": plan,
+        "currency": body.currency,
+        "user_id": user_id,
+        "invoice_id": inv_id,
+    }
 
 
 @app.get("/api/account/receipts")
@@ -1505,6 +1593,8 @@ class DemoLoginRequest(BaseModel):
 
 @app.post("/api/auth/demo-login")
 def demo_login(response: Response, body: DemoLoginRequest | None = None):
+    if os.environ.get("ENABLE_DEMO_LOGIN", "0") != "1":
+        raise HTTPException(403, "Demo login is disabled. Please sign in with Google.")
     email = (body.email if body and body.email else "sickgenixmusic@gmail.com").strip().lower()
     name = (body.name if body and body.name else "ClipCraft Admin").strip()
     is_owner = email in (_owner_email(), "sickgenixmusic@gmail.com")
@@ -2136,25 +2226,58 @@ class AutopilotSettingsUpdate(BaseModel):
     default_stagger_hours: int | None = Field(default=None, ge=1, le=48)
     auto_traffic_cta: str | None = Field(default=None, max_length=300)
     night_window_only: bool | None = None
-    shorts_per_day: int | None = Field(default=None, ge=1, le=5)
-    short_slots_ist: str | None = Field(default=None, max_length=64)
+    shorts_per_day: int | None = Field(default=None, ge=1, le=15)
+    short_slots_ist: str | None = Field(default=None, max_length=160)
+    clipping_youtube_id: str | None = Field(default=None, max_length=64)
+    clipping_instagram_id: str | None = Field(default=None, max_length=64)
+    clipping_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema", "music_glow"] | None = None
+    clipping_watermark: str | None = Field(default=None, max_length=48)
+    auto_content_rewards: bool | None = None
+    clipping_hourly_mode: bool | None = None
+    clipping_shorts_per_day: int | None = Field(default=None, ge=1, le=15)
+    clipping_slots_ist: str | None = Field(default=None, max_length=160)
 
 
 class AutopilotChannelCreate(BaseModel):
     channel_input: str = Field(min_length=2, max_length=240)
     channel_name: str = Field(default="", max_length=80)
-    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema"] = "rounded_cinema"
+    channel_mode: Literal["clipping", "music", ""] = ""
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema", "music_glow"] = "music_glow"
     ultra_quality: bool = True
     auto_silence_cut: bool = True
     voice_boost: bool = True
     caption_size: Literal["small", "medium", "large", "xlarge"] = "large"
     max_clips: int = Field(default=2, ge=1, le=5)
     target_clip_seconds: int = Field(default=35, ge=15, le=60)
+    min_clip_seconds: int = Field(default=0, ge=0, le=60)
+    max_clip_seconds: int = Field(default=0, ge=0, le=90)
     watermark_text: str = Field(default="@clipraag_ai", max_length=48)
+    hook_title: str = Field(default="", max_length=90)
+    required_hashtags: str = Field(default="", max_length=180)
+    required_mention: str = Field(default="", max_length=80)
+    campaign_id: str = Field(default="", max_length=64)
     platforms: list[Literal["youtube", "instagram"]] = Field(default_factory=lambda: ["youtube"])
     auto_publish: bool = True
     target_social_id: str = Field(default="", max_length=64)
     target_instagram_id: str = Field(default="", max_length=64)
+
+
+class AutopilotClipSourceRequest(BaseModel):
+    source_url: str = Field(min_length=4, max_length=400)
+    title: str = Field(default="", max_length=140)
+    channel_name: str = Field(default="", max_length=80)
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema", "music_glow"] = "music_glow"
+    max_clips: int = Field(default=2, ge=1, le=5)
+    target_clip_seconds: int = Field(default=35, ge=15, le=60)
+    watermark_text: str = Field(default="", max_length=48)
+    hook_title: str = Field(default="", max_length=90)
+    required_hashtags: str = Field(default="", max_length=180)
+    required_mention: str = Field(default="", max_length=80)
+    platforms: list[Literal["youtube", "instagram"]] = Field(default_factory=lambda: ["youtube"])
+    auto_publish: bool = True
+    target_social_id: str = Field(default="", max_length=64)
+    target_instagram_id: str = Field(default="", max_length=64)
+    force_reclip: bool = False
 
 
 class AutopilotToggleRequest(BaseModel):
@@ -2181,8 +2304,26 @@ def admin_autopilot_settings(body: AutopilotSettingsUpdate, _: dict = Depends(ad
         night_window_only=body.night_window_only,
         shorts_per_day=body.shorts_per_day,
         short_slots_ist=body.short_slots_ist,
+        clipping_youtube_id=body.clipping_youtube_id,
+        clipping_instagram_id=body.clipping_instagram_id,
+        clipping_template=body.clipping_template,
+        clipping_watermark=body.clipping_watermark,
+        auto_content_rewards=body.auto_content_rewards,
+        clipping_hourly_mode=body.clipping_hourly_mode,
+        clipping_shorts_per_day=body.clipping_shorts_per_day,
+        clipping_slots_ist=body.clipping_slots_ist,
     )
     return {"status": "saved", "settings": updated}
+
+
+@app.post("/api/admin/autopilot/clip-source")
+def admin_autopilot_clip_source(body: AutopilotClipSourceRequest, _: dict = Depends(admin_user)):
+    try:
+        return autopilot_engine.queue_clipping_source(body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.post("/api/admin/autopilot/channels")
@@ -2489,7 +2630,7 @@ def process_upload(
     split_ratio: float = Form(0.50),
     processing_mode: str = Form("auto"),
     cinematic: bool = Form(False),
-    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema"] = Form("none"),
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema", "music_glow"] = Form("none"),
     ultra_quality: bool = Form(False),
     auto_silence_cut: bool = Form(False),
     voice_boost: bool = Form(False),
@@ -2628,7 +2769,8 @@ def _youtube_runtime():
 
 def _yt_dlp_platform_args(url: str) -> list[str]:
     if valid_youtube_url(url):
-        return ["--js-runtimes", _youtube_runtime(), "--extractor-args", "youtube:player_client=android,web"]
+        rt = _youtube_runtime()
+        return ["--js-runtimes", rt] if ":" in rt or shutil.which(rt) else []
     return []
 
 
@@ -2639,9 +2781,9 @@ def _source_platform_label(url: str) -> str:
 def _download_source(url: str, source: Path, *, speculative: bool = False, max_height: int = 1080) -> None:
     label = _source_platform_label(url)
     fmt = (
-        f"bv*[height<={max_height}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
-        f"b[height<={max_height}][ext=mp4]/"
-        f"bv*[height<={max_height}]+ba/b[height<={max_height}]/b"
+        f"bv*[height<={max_height}][vcodec^=avc1]+ba[ext=m4a]/"
+        f"bv*[height<={max_height}]+ba/"
+        f"b[height<={max_height}][ext=mp4]/b"
     )
     command(
         [sys.executable, "-m", "yt_dlp",
@@ -3588,8 +3730,8 @@ def _pick_popular_music_highlights(
         ch_dur = ce - cs
         if ch_dur < 18.0:
             continue
-        # Aim ~30-35% into the track so the clip hits the main hook/chorus rather than intro silence
-        s = round(max(0.0, min(max(0.0, dur - c_len), cs + min(26.0, ch_dur * 0.35))), 2)
+        # Aim ~25-28% into the track so our 65s vocal hook probe catches the exact chorus drop
+        s = round(max(0.0, min(max(0.0, dur - c_len), cs + min(18.0, ch_dur * 0.26))), 2)
         e = round(min(dur, s + c_len), 2)
         ch_title = " ".join(str(ch.get("title") or "").split())[:42] or clean_base
         candidates.append((0.0, -ch_dur, s, e, ch_title))
@@ -3657,9 +3799,9 @@ def _download_source_section(url: str, start: float, end: float, target_file: Pa
                 log.warning("Twitch HLS slice fallback failed (%s-%s): %s", start, end, tw_exc)
         section_arg = f"*{s_start:.2f}-{s_end:.2f}"
         fmt = (
-            f"bv*[height<={max_height}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
-            f"b[height<={max_height}][ext=mp4]/"
-            f"bv*[height<={max_height}]+ba/b[height<={max_height}]/b"
+            f"bv*[height<={max_height}][vcodec^=avc1]+ba[ext=m4a]/"
+            f"bv*[height<={max_height}]+ba/"
+            f"b[height<={max_height}][ext=mp4]/b"
         )
         cmd = [
             sys.executable, "-m", "yt_dlp",
@@ -4547,13 +4689,19 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
         min_sec = 0 if parsed_manual_ranges else int(request.min_clip_seconds or 0)
         max_sec = 0 if parsed_manual_ranges else int(request.max_clip_seconds or 0)
 
-        is_music_track = bool(
-            (not request.auto_silence_cut)
-            or any(
-                k in (yt_title or "").lower()
-                for k in ("music", "mashup", "chillout", "lofi", "lo-fi", "remix", "song", "beats", "jukebox", "mix ")
-            )
+        yt_title_low = (yt_title or "").lower()
+        looks_like_spoken_clip = any(
+            k in yt_title_low for k in ("podcast", "interview", "episode", "reaction", "explained", "documentary")
         )
+        if request.processing_mode == "music":
+            is_music_track = True
+        elif request.processing_mode == "clipping":
+            is_music_track = False
+        else:
+            is_music_track = (not looks_like_spoken_clip) and any(
+                k in yt_title_low
+                for k in ("mashup", "chillout", "lofi", "lo-fi", "remix", "jukebox", "non-stop", "atronix", "choursh", "slowed", "reverb")
+            )
         if is_music_track and not yt_heatmap and not audio_peaks and source.is_file() and duration > 20.0:
             try:
                 command(
@@ -4614,7 +4762,20 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                 continue
 
             if not parsed_manual_ranges and request.hook_start is None:
-                # Only adjust duration using clean dialogue boundaries or audio silences — never chop mid-sentence!
+                # Always snap spoken clips to clean sentence/dialogue bounds and music clips to pause dips — never chop mid-word!
+                eff_min_s = max(10.0, float(min_sec or 14.0))
+                eff_max_s = float(max_sec or (58.0 if (end - start) <= 58.0 else max(45.0, end - start + 4.0)))
+                if not is_music_track and dialogue_units:
+                    start, end = _snap_to_segment_bounds(
+                        start, end, dialogue_units, duration,
+                        min_len=eff_min_s,
+                        max_len=eff_max_s,
+                        units=dialogue_units,
+                    )
+                elif audio_silences:
+                    start = max(0.0, _snap_time_to_silence(start, audio_silences, max_shift=4.0))
+                    end = min(duration, max(start + eff_min_s, _snap_time_to_silence(end, audio_silences, max_shift=4.5)))
+
                 grace_max = max_sec + 6 if max_sec >= 5 else 0
                 if grace_max and (end - start) > grace_max:
                     target_e = start + max_sec
@@ -4912,34 +5073,44 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
             is_clipx = request.viral_template == "clipx_hd"
             is_viral_hook = request.viral_template == "viral_hook"
             is_rounded = request.viral_template == "rounded_cinema"
-            mood_cfg = _resolve_mood_profile(yt_title or hook_text, caption) if (request.mood_auto and not is_clipx and not is_viral_hook and not is_rounded) else None
-            eff_caption_font = "DejaVu Sans" if is_rounded else ("Arial Black" if is_clipx else (mood_cfg["caption_font"] if mood_cfg else request.caption_font))
-            eff_caption_style = "Viral Shorts" if (is_clipx or is_rounded) else (mood_cfg["caption_style"] if mood_cfg else request.caption_style)
-            eff_caption_color = "#FACC15" if is_rounded else ("#22C55E" if is_clipx else (mood_cfg["caption_color"] if mood_cfg else request.caption_color))
-            eff_caption_anim = "none" if is_rounded else ("pop" if is_clipx else (mood_cfg["caption_animation"] if mood_cfg else request.caption_animation))
-            eff_caption_italic = False if is_rounded else (True if is_clipx else (mood_cfg["caption_italic"] if mood_cfg else None))
-            eff_rhythm_zoom = True if (is_clipx or is_rounded) else (mood_cfg["rhythm_zoom"] if mood_cfg else request.rhythm_zoom)
+            is_music_glow = request.viral_template == "music_glow"
+            is_custom_viral = is_clipx or is_viral_hook or is_rounded or is_music_glow
+            mood_cfg = _resolve_mood_profile(yt_title or hook_text, caption) if (request.mood_auto and not is_custom_viral) else None
+            eff_caption_font = "DejaVu Sans" if (is_rounded or is_music_glow) else ("Arial Black" if is_clipx else (mood_cfg["caption_font"] if mood_cfg else request.caption_font))
+            eff_caption_style = "Minimal Style" if is_music_glow else ("Viral Shorts" if (is_clipx or is_rounded) else (mood_cfg["caption_style"] if mood_cfg else request.caption_style))
+            eff_caption_color = "#FACC15" if (is_rounded or is_music_glow) else ("#22C55E" if is_clipx else (mood_cfg["caption_color"] if mood_cfg else request.caption_color))
+            eff_caption_anim = "fade_in" if is_music_glow else ("none" if is_rounded else ("pop" if is_clipx else (mood_cfg["caption_animation"] if mood_cfg else request.caption_animation)))
+            eff_caption_italic = False if (is_rounded or is_music_glow) else (True if is_clipx else (mood_cfg["caption_italic"] if mood_cfg else None))
+            eff_rhythm_zoom = True if (is_clipx or is_rounded or is_music_glow) else (mood_cfg["rhythm_zoom"] if mood_cfg else request.rhythm_zoom)
             eff_bar_color = mood_cfg["bar_color"] if mood_cfg else None
             eff_accent_rgb = mood_cfg["accent_rgb"] if mood_cfg else (250, 204, 21)
-            eff_grade_vf = _HD_CLIPX_VF if (is_clipx or is_viral_hook or is_rounded) else (mood_cfg["vf"] if mood_cfg else (_ULTRA_SILK_VF if request.ultra_quality else ""))
+            eff_grade_vf = _HD_CLIPX_VF if is_custom_viral else (mood_cfg["vf"] if mood_cfg else (_ULTRA_SILK_VF if request.ultra_quality else ""))
             eff_framing = (
                 "fit"
-                if (framing != "split" and (is_clipx or is_viral_hook or (mood_cfg and mood_cfg["prefer_blur_fit"])))
+                if (framing != "split" and (is_clipx or is_viral_hook or is_music_glow or (mood_cfg and mood_cfg["prefer_blur_fit"])))
                 else ("smart" if (is_rounded and framing != "split") else framing)
             )
-            eff_blur_fit = eff_framing == "fit" and not is_viral_hook and not is_rounded and (bool(mood_cfg) or request.viral_template != "none")
-            eff_voice_boost = True if (is_clipx or is_viral_hook or is_rounded) else (request.voice_boost if request.mood_auto else (request.voice_boost or request.ultra_quality))
-            eff_fg_ratio = 0.84 if is_clipx else 0.72
-            eff_scale_flags = "lanczos+accurate_rnd+full_chroma_int" if (is_clipx or is_viral_hook or is_rounded or request.ultra_quality) else "bicubic"
-            eff_show_progress = False if (is_clipx or is_viral_hook or is_rounded) else bool(request.progress_bar or request.viral_template != "none")
-            eff_caption_pill = False if (is_clipx or is_viral_hook or is_rounded) else request.caption_pill
+            eff_blur_fit = eff_framing == "fit" and not is_viral_hook and not is_rounded and (is_music_glow or bool(mood_cfg) or request.viral_template != "none")
+            eff_voice_boost = True if is_custom_viral else (request.voice_boost if request.mood_auto else (request.voice_boost or request.ultra_quality))
+            eff_fg_ratio = 0.84 if is_clipx else (0.78 if is_music_glow else 0.72)
+            eff_scale_flags = "lanczos+accurate_rnd+full_chroma_int" if (is_custom_viral or request.ultra_quality) else "bicubic"
+            eff_show_progress = False if is_custom_viral else bool(request.progress_bar or request.viral_template != "none")
+            eff_caption_pill = False if is_custom_viral else request.caption_pill
             eff_wm_top_center = is_clipx
-            eff_max_words = 2 if (is_clipx or is_rounded) else 3
+            eff_max_words = 5 if is_music_glow else (2 if (is_clipx or is_rounded) else 3)
             eff_margin_v = 300 if is_rounded else (175 if is_clipx else (245 if is_viral_hook else None))
             eff_editorial_duo = is_rounded
 
             tpl_png_path = None
-            if request.viral_template in ("pro_cinema", "glass_tweet", "viral_hook", "rounded_cinema"):
+            if is_music_glow and not is_music_track:
+                tpl_png_path = build_music_glow_clipping_overlay_png(
+                    job_dir / f"tpl_{index}.png",
+                    render_w,
+                    render_h,
+                    title=(effective_hook_title or hook_text or yt_title or "Viral Highlight"),
+                    watermark_text=str(request.watermark_text or ""),
+                )
+            elif request.viral_template in ("pro_cinema", "glass_tweet", "viral_hook", "rounded_cinema"):
                 clean_src_hdr = re.sub(r"\s*[-|]\s*(?:Atronix|Choursh).*$", "", (yt_title or "").strip(), flags=re.I)
                 overlay_hook = (
                     (f"{clean_src_hdr[:42].strip()} • Part {index}" if is_music_track and clean_src_hdr else (effective_hook_title or hook_text))
@@ -4971,33 +5142,121 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
             h["face_cx"] = cx
             h["face_cy"] = cy
 
-            # MUSIC VISUAL MODE: 23M-style 1:1 aesthetic B-roll / 3D sky on black 9:16 + clean centered ALL-CAPS lyrics!
+            # MUSIC VISUAL MODE: Full-bleed 9:16 aesthetic sky/B-roll + crisp title overlay + Roman Hindi (Hinglish) lyrics
             if is_music_track and eff_framing != "split":
-                music_ass_ok = make_karaoke_ass(
-                    clip_transcript,
-                    sub_start,
-                    sub_end,
-                    ass_file,
-                    caption_font="DejaVu Sans",
-                    caption_style="Minimal Style",
-                    caption_color="#FFFFFF",
-                    caption_animation="fade_in",
-                    hook_title=None,
-                    caption_position="middle",
-                    watermark_text="",
-                    caption_size="small",
-                    caption_uppercase=True,
-                    caption_italic=False,
-                    caption_pill=False,
-                    max_words_per_group=4,
+                clean_music_hdr = (
+                    re.sub(r"\s*[-|]\s*(?:Atronix|Choursh).*$", "", (yt_title or "").strip(), flags=re.I)
+                    or yt_title
+                    or hook_text
+                    or ""
+                )
+                eff_seek = seek_start
+                eff_dur = clip_duration
+                probe_span = (
+                    min(65.0, max(clip_duration + 22.0, duration - seek_start))
+                    if render_source == source
+                    else clip_duration
+                )
+                roman_tr = transcribe_roman_hindi_lyrics(
+                    render_source, eff_seek, probe_span, title=clean_music_hdr
+                )
+                lyrics_tr = clip_transcript
+                lyr_start, lyr_end = sub_start, sub_end
+                lyrics_usable = False
+                music_hook_line = ""
+                if roman_tr and roman_tr.get("segments"):
+                    raw_segs = roman_tr["segments"]
+                    music_hook_line = str(roman_tr.get("hook_line") or raw_segs[0]["text"]).strip()
+                    # Snap clip start cleanly right onto the catchiest sung hook/chorus line (zero dead instrumental intro!)
+                    if render_source == source and raw_segs:
+                        hook_target = float(roman_tr.get("hook_start") or raw_segs[0]["start"])
+                        hook_cands = [
+                            seg["start"] for seg in raw_segs
+                            if (probe_span - seg["start"]) >= 16.0 and seg["start"] >= max(0.0, hook_target - 1.0)
+                        ]
+                        anchor_s = (
+                            hook_cands[0]
+                            if hook_cands
+                            else (raw_segs[0]["start"] if (probe_span - raw_segs[0]["start"]) >= 16.0 else None)
+                        )
+                        if anchor_s is not None and anchor_s > 0.7:
+                            shift_s = max(0.0, round(anchor_s - 0.35, 2))
+                            eff_seek += shift_s
+                            raw_segs = [
+                                {
+                                    **seg,
+                                    "start": round(max(0.0, seg["start"] - shift_s), 2),
+                                    "end": round(max(0.4, seg["end"] - shift_s), 2),
+                                }
+                                for seg in raw_segs
+                                if seg["end"] > shift_s + 0.3
+                            ]
+                    # Snap clip end cleanly right after a completed lyric line (no mid-word cutoff!)
+                    min_ok = max(16.0, clip_duration * 0.58)
+                    max_ok = clip_duration + 6.0 if render_source == source else clip_duration
+                    complete_ends = [
+                        seg["end"] for seg in raw_segs
+                        if min_ok <= seg["end"] <= max_ok
+                    ]
+                    if complete_ends:
+                        best_end = min(complete_ends, key=lambda t: abs(t - clip_duration))
+                        eff_dur = round(min(max_ok, best_end + 0.9), 2)
+                        raw_segs = [seg for seg in raw_segs if seg["start"] < (eff_dur - 0.7)]
+                        for seg in raw_segs:
+                            seg["end"] = min(seg["end"], eff_dur - 0.35)
+                    lyrics_tr = {"language": "hi-Latn", "segments": raw_segs, "words": []}
+                    lyr_start, lyr_end = 0.0, eff_dur
+                    lyrics_usable = bool(raw_segs)
+                else:
+                    slice_words = [
+                        w for w in (clip_transcript.get("words") or [])
+                        if float(w.get("end") or 0) > sub_start and float(w.get("start") or 0) < sub_end and str(w.get("word") or "").strip()
+                    ]
+                    probs = [float(w.get("probability") or 0.0) for w in slice_words if w.get("probability") is not None]
+                    avg_prob = (sum(probs) / len(probs)) if probs else 0.0
+                    if slice_words and (avg_prob == 0.0 or avg_prob >= 0.58):
+                        roman_words = []
+                        for w in slice_words:
+                            rw = devanagari_to_roman(str(w.get("word") or "").strip())
+                            rw = re.sub(r"[^\x20-\x7e]+", "", rw).strip()
+                            if rw:
+                                roman_words.append({**w, "word": rw})
+                        if roman_words:
+                            lyrics_tr = {"language": "hi-Latn", "words": roman_words, "segments": []}
+                            lyrics_usable = True
+
+                music_ass_ok = (
+                    make_karaoke_ass(
+                        lyrics_tr,
+                        lyr_start,
+                        lyr_end,
+                        ass_file,
+                        caption_font="DejaVu Sans",
+                        caption_style="Minimal Style",
+                        caption_color="#FACC15",
+                        caption_animation="fade_in",
+                        hook_title=None,
+                        caption_position="middle",
+                        watermark_text="",
+                        caption_size="small",
+                        caption_uppercase=True,
+                        caption_italic=False,
+                        caption_y_pct=77.0,
+                        caption_scale=0.68,
+                        caption_pill=False,
+                        max_words_per_group=5,
+                        colorful_music=True,
+                    )
+                    if lyrics_usable
+                    else False
                 )
                 try:
                     mv_enc = get_fast_video_encoder(threads=threads_per_job, quality="high")
                     used_mood, used_mode = render_music_visual_short(
                         source_media=render_source,
-                        seek_start=seek_start,
-                        duration=clip_duration,
-                        title=yt_title or hook_text or "",
+                        seek_start=eff_seek,
+                        duration=eff_dur,
+                        title=clean_music_hdr,
                         lyrics_text=caption,
                         ass_file=ass_file if music_ass_ok else None,
                         out_mp4=final,
@@ -5007,6 +5266,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                         height=render_h,
                         encoder_args=mv_enc,
                     )
+                    clip_duration = eff_dur
                     probe(final)
                     _link_slice_to_raw(slice_file, raw)
                     return {
@@ -5020,10 +5280,10 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                         "download_url": f"/api/jobs/{job_id}/clips/{index}",
                         "resolution": f"{render_w}x{render_h}",
                         "virality_score": h.get("virality_score", 95),
-                        "hook_title": hook_text or h.get("hook_title", ""),
+                        "hook_title": music_hook_line or hook_text or h.get("hook_title", ""),
                         "music_emotion": used_mood,
                         "music_visual_mode": used_mode,
-                        "seo": metadata(caption, index),
+                        "seo": metadata(music_hook_line or caption, index),
                     }
                 except Exception as mv_exc:
                     log.warning("Music visual replacement fallback to standard clip %s: %s", index, mv_exc)
@@ -5080,7 +5340,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                     post_list = ["fps=30"]
                     if eff_grade_vf:
                         post_list.append(eff_grade_vf)
-                    if eff_rhythm_zoom and is_clipx:
+                    if eff_rhythm_zoom and (is_clipx or is_music_glow):
                         post_list.append(_rhythm_zoom_filter(render_w, render_h, use_lanczos=True).lstrip(","))
                     if mood_cfg and mood_cfg.get("fade"):
                         post_list.extend(["fade=t=in:st=0:d=0.35", f"fade=t=out:st={max(0.5, clip_duration - 0.35):.3f}:d=0.35"])
@@ -5122,7 +5382,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
 
                 fast_encoder = get_fast_video_encoder(
                     threads=threads_per_job,
-                    quality="high" if (request.ultra_quality or is_clipx or is_viral_hook or is_rounded) else request.quality,
+                    quality="high" if (request.ultra_quality or is_custom_viral) else request.quality,
                 )
                 turbo_audio = (
                     ["-af", _VOICE_BOOST_AF, "-c:a", "aac", "-b:a", "192k"]
@@ -5173,19 +5433,20 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                 hook_title=effective_hook_title if (not tpl_png_path and not is_clipx and (request.show_hook_title or h.get("custom_hook"))) else None,
                 caption_position=request.caption_position,
                 watermark_text="" if tpl_png_path else (request.watermark_text or ("@clipraag_ai" if is_clipx else "")),
-                caption_size=request.caption_size,
-                caption_uppercase=True if is_clipx else request.caption_uppercase,
+                caption_size="small" if is_music_glow else request.caption_size,
+                caption_uppercase=True if (is_clipx or is_music_glow) else request.caption_uppercase,
                 split_layout=(eff_framing == "split"),
                 caption_italic=eff_caption_italic,
                 split_ratio=request.split_ratio,
-                caption_y_pct=request.caption_y_pct,
-                caption_scale=request.caption_scale,
+                caption_y_pct=77.0 if is_music_glow else request.caption_y_pct,
+                caption_scale=0.68 if is_music_glow else request.caption_scale,
                 caption_offset_sec=request.caption_offset_sec,
                 caption_pill=eff_caption_pill,
                 watermark_top_center=eff_wm_top_center,
                 max_words_per_group=eff_max_words,
                 custom_margin_v=eff_margin_v,
                 editorial_duo=eff_editorial_duo,
+                colorful_music=is_music_glow,
             )
 
             std_post_parts: list[str] = []
@@ -5221,7 +5482,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                 post_list = ["fps=30"] if request.quality != "high" else []
                 if eff_grade_vf:
                     post_list.append(eff_grade_vf)
-                if eff_rhythm_zoom and is_clipx:
+                if eff_rhythm_zoom and (is_clipx or is_music_glow):
                     post_list.append(_rhythm_zoom_filter(render_w, render_h, use_lanczos=True).lstrip(","))
                 if request.cinematic or (mood_cfg and mood_cfg.get("fade")):
                     post_list.extend([
@@ -5273,7 +5534,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
                 if eff_grade_vf:
                     filters.append(eff_grade_vf)
                 if eff_rhythm_zoom:
-                    filters.append(_rhythm_zoom_filter(render_w, render_h, use_lanczos=(is_clipx or is_viral_hook or request.ultra_quality)).lstrip(","))
+                    filters.append(_rhythm_zoom_filter(render_w, render_h, use_lanczos=(is_custom_viral or request.ultra_quality)).lstrip(","))
                 filters.extend(["setsar=1", "format=yuv420p"])
                 render_graph = ",".join(filters)
                 use_fc = False
@@ -5286,7 +5547,7 @@ def _execute_video_pipeline(job_id: str, request: VideoRequest, user: dict, uplo
 
             fast_encoder = get_fast_video_encoder(
                 threads=threads_per_job,
-                quality="high" if (request.ultra_quality or is_clipx or is_viral_hook or is_rounded) else request.quality,
+                quality="high" if (request.ultra_quality or is_custom_viral) else request.quality,
             )
             command(_build_ffmpeg_render_cmd(
                 seek_start,
@@ -6203,7 +6464,7 @@ def _build_viral_template_overlay_png(
 class EditRequest(BaseModel):
     background: Literal["black", "white", "blur"] = "black"
     visual_effect: Literal["original", "lofi", "sad", "romantic", "mono", "vivid", "ultra_silk"] = "original"
-    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema"] = "none"
+    viral_template: Literal["none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema", "music_glow"] = "none"
     auto_silence_cut: bool = False
     progress_bar: bool = False
     voice_boost: bool = False
@@ -7063,7 +7324,7 @@ _REQ_ALLOWED_ENUMS = {
     "video_fit": {"contain", "cover", "split"},
     "background": {"blur", "black", "white"},
     "visual_effect": {"original", "lofi", "sad", "romantic", "mono", "vivid", "ultra_silk"},
-    "viral_template": {"none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema"},
+    "viral_template": {"none", "pro_cinema", "glass_tweet", "clipx_hd", "viral_hook", "rounded_cinema", "music_glow"},
     "title_style": {"light", "dark"},
     "quality": {"standard", "high", "compact"},
     "logo_position": {"top-right", "top-left", "top-center", "bottom-right", "bottom-left", "bottom-center", "custom"},

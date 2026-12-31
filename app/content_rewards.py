@@ -7,6 +7,7 @@ import json
 import os
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import urlparse
@@ -404,6 +405,13 @@ def parse_campaign_rules_smart(rules_text: str, campaign_title: str = "") -> dic
     }
 
 
+def _extract_next_f_text(raw_html: str) -> str:
+    scripts = re.findall(r"self\.__next_f\.push\(\[1,\"(.*?)\"\]\)", raw_html, re.S)
+    if not scripts:
+        return raw_html.replace("\\u0026", "&")
+    return "\n".join(scripts).replace('\\"', '"').replace("\\\\", "\\").replace("\\u0026", "&")
+
+
 def fetch_content_rewards_campaign(campaign_url: str) -> dict:
     """Safely fetch public campaign metadata & rules from a contentrewards.com campaign URL."""
     parsed = urlparse((campaign_url or "").strip())
@@ -415,8 +423,11 @@ def fetch_content_rewards_campaign(campaign_url: str) -> dict:
     try:
         resp = requests.get(
             campaign_url.strip(),
-            timeout=10,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; ClipCraftStudio/1.0)"},
+            timeout=20,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
         )
     except requests.RequestException as exc:
         raise HTTPException(502, f"Could not reach contentrewards.com: {exc}") from exc
@@ -425,60 +436,88 @@ def fetch_content_rewards_campaign(campaign_url: str) -> dict:
         raise HTTPException(502, f"Content Rewards returned HTTP {resp.status_code}")
 
     raw_html = resp.text
-    # Extract plain readable text (strip scripts/styles)
+    rsc = _extract_next_f_text(raw_html)
+    cid_match = re.search(r"/c/campaigns/([a-f0-9-]{36})", parsed.path, re.I)
+    camp_uuid = cid_match.group(1) if cid_match else ""
+
     no_scripts = re.sub(r"<script[^>]*>.*?</script>|<style[^>]*>.*?</style>", " ", raw_html, flags=re.S | re.I)
     plain = html_lib.unescape(re.sub(r"<[^>]+>", " ", no_scripts))
     plain = " ".join(plain.split())
 
     title = ""
-    m_og_title = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', raw_html, re.I)
-    if m_og_title:
-        title = html_lib.unescape(m_og_title.group(1)).strip()
-    elif re.search(r"<title>(.*?)</title>", raw_html, re.I | re.S):
-        title = html_lib.unescape(re.search(r"<title>(.*?)</title>", raw_html, re.I | re.S).group(1)).strip()
-    title = re.sub(r":\s*Earn\s+\$[\d.]+\s+per\s+1K\s+Views$", "", title, flags=re.I).strip()
+    if camp_uuid:
+        m_rsc_name = re.search(
+            rf'"id"\s*:\s*"{re.escape(camp_uuid)}".{{0,500}}?"(?:name|title)"\s*:\s*"([^"]{{3,160}})"',
+            rsc,
+            re.S,
+        )
+        if m_rsc_name:
+            title = html_lib.unescape(m_rsc_name.group(1)).strip()
+    if not title:
+        m_og_title = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', raw_html, re.I)
+        if m_og_title:
+            title = html_lib.unescape(m_og_title.group(1)).strip()
+        elif re.search(r"<title>(.*?)</title>", raw_html, re.I | re.S):
+            title = html_lib.unescape(re.search(r"<title>(.*?)</title>", raw_html, re.I | re.S).group(1)).strip()
+    title = re.sub(r":\s*(?:Earn\s+)?\$[\d.]+\s*(?:/|per)\s*1K\s*Views.*$", "", title, flags=re.I).strip()
 
     desc = ""
-    m_og_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', raw_html, re.I)
-    if m_og_desc:
-        desc = html_lib.unescape(m_og_desc.group(1)).strip()
+    m_rsc_desc = re.search(r'"description"\s*:\s*"([^"]{12,1200})"', rsc)
+    if m_rsc_desc:
+        desc = html_lib.unescape(m_rsc_desc.group(1).replace("\\n", " ")).strip()
+    if not desc:
+        m_og_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', raw_html, re.I)
+        if m_og_desc:
+            desc = html_lib.unescape(m_og_desc.group(1)).strip()
 
-    # Extract organization name and rate from embedded JSON
     creator = "Content Rewards Brand"
-    m_org = re.search(r'\\"organizationName\\":\\"([^\\"]+)\\"', raw_html)
+    m_org = re.search(r'"organizationName"\s*:\s*"([^"]+)"', rsc)
     if m_org:
-        creator = m_org.group(1).strip()
+        creator = html_lib.unescape(m_org.group(1)).strip()
 
     cpm_usd = 1.0
-    m_rate = re.search(r'\\"rate\\":(\d+)', raw_html)
+    m_rate = re.search(r'"rate(?:Cents)?"\s*:\s*(\d+)', rsc)
     if m_rate:
         cpm_usd = round(int(m_rate.group(1)) / 100.0, 2)
     else:
-        m_cpm_txt = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*per\s*1,?000", desc + " " + plain, re.I)
+        m_cpm_txt = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*(?:/|per)\s*1,?000", desc + " " + plain, re.I)
         if m_cpm_txt:
             cpm_usd = float(m_cpm_txt.group(1))
 
     min_payout_usd = 10.0
-    m_min_p = re.search(r'\\"minPayout\\":(\d+)', raw_html)
+    m_min_p = re.search(r'"minPayout(?:Cents)?"\s*:\s*(\d+)', rsc)
     if m_min_p:
         min_payout_usd = round(int(m_min_p.group(1)) / 100.0, 2)
 
-    # Extract snippet of campaign brief between title and "Accepting clips" / "TikTok"
     brief = desc
     m_brief = re.search(r"Join Campaign\s+(?:Reach\s+)?(.{20,900}?)(?:Accepting clips|TikTok\s+Per 1K)", plain, re.I)
-    if m_brief:
+    if m_brief and len(m_brief.group(1).strip()) > len(brief):
         brief = m_brief.group(1).strip()
 
-    # Extract YouTube / Twitch links / channels and hashtags from page
-    yt_links = re.findall(r"https?://(?:www\.|m\.|clips\.)?(?:youtube\.com|youtu\.be|twitch\.tv)/[^\s\"'<>\\]+", raw_html)
-    yt_source = next(
-        (u for u in yt_links if "watch?v=" in u or "youtu.be/" in u or "/videos/" in u or "/clip/" in u or "clips.twitch.tv/" in u),
-        yt_links[0] if yt_links else "",
+    all_media = list(
+        dict.fromkeys(
+            re.findall(
+                r"https?://(?:www\.|m\.|clips\.|drive\.)?(?:youtube\.com|youtu\.be|twitch\.tv|drive\.google\.com|dropbox\.com)/[^\s\"'<>\\]+",
+                rsc + "\n" + raw_html,
+            )
+        )
     )
-    hashtags = list(dict.fromkeys(re.findall(r"#[A-Za-z0-9_]{2,25}", raw_html)))
+    yt_source = next(
+        (
+            u for u in all_media
+            if any(p in u for p in ("watch?v=", "youtu.be/", "/live/", "/videos/", "/clip/", "clips.twitch.tv/"))
+        ),
+        next((u for u in all_media if "youtube.com/@" in u or "youtube.com/channel/" in u), all_media[0] if all_media else ""),
+    )
+    locked_refs = 0
+    m_locked = re.search(r'"lockedReferences"\s*:\s*(\d+)', rsc)
+    if m_locked:
+        locked_refs = int(m_locked.group(1))
+
+    hashtags = list(dict.fromkeys(re.findall(r"#[A-Za-z0-9_]{2,25}", f"{brief} {desc}")))
     clean_tags = [t for t in hashtags if t.lower() not in ("#main", "#fff", "#000")]
 
-    analysis = parse_campaign_rules_smart(f"{brief} {desc}", title)
+    analysis = parse_campaign_rules_smart(f"{title} {brief} {desc}", title)
     if clean_tags:
         analysis["preset"]["required_hashtags"] = " ".join(clean_tags[:5])
 
@@ -492,12 +531,161 @@ def fetch_content_rewards_campaign(campaign_url: str) -> dict:
         "brief": brief,
         "description": desc,
         "source_url": yt_source,
+        "assets_locked": bool(locked_refs and not yt_source),
         "campaign_url": campaign_url.strip(),
         "analysis": analysis,
     }
 
 
-def create_content_rewards_router(plan_connection, current_user_dep, require_admin_dep) -> APIRouter:
+def sync_live_content_rewards_campaigns(db, limit: int = 12) -> dict:
+    """Fetch active YouTube-eligible paid clipping campaigns from contentrewards.com/c/discover/clipping."""
+    ensure_content_rewards_tables(db)
+    resp = requests.get(
+        "https://contentrewards.com/c/discover/clipping",
+        timeout=20,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    resp.raise_for_status()
+    rsc = _extract_next_f_text(resp.text)
+
+    # Extract embedded campaign cards from RSC
+    cards: list[dict] = []
+    seen_ids: set[str] = set()
+    for m in re.finditer(r'"id"\s*:\s*"([a-f0-9-]{36})"', rsc):
+        cid = m.group(1)
+        if cid in seen_ids:
+            continue
+        chunk = rsc[max(0, m.start() - 250) : m.end() + 750]
+        if '"platforms"' not in chunk or '"title"' not in chunk:
+            continue
+        m_title = re.search(r'"title"\s*:\s*"([^"]{3,160})"', chunk)
+        m_plat = re.search(r'"platforms"\s*:\s*\[([^\]]+)\]', chunk)
+        if not m_title or not m_plat:
+            continue
+        plats_low = m_plat.group(1).lower()
+        if "youtube" not in plats_low:
+            continue
+        m_rate = re.search(r'"payoutSortRaw"\s*:\s*([0-9.]+)', chunk)
+        m_budget = re.search(r'"availableBudgetRaw"\s*:\s*([0-9.]+)', chunk)
+        m_org = re.search(r'"organizationProfileHandle"\s*:\s*"([^"]+)"', chunk)
+        m_ver = re.search(r'"isVerified"\s*:\s*(true|false)', chunk)
+        m_app = re.search(r'"requiresApplication"\s*:\s*(true|false)', chunk)
+        budget = float(m_budget.group(1)) if m_budget else 0.0
+        if budget < 10.0:
+            continue
+        seen_ids.add(cid)
+        cards.append(
+            {
+                "uuid": cid,
+                "title": html_lib.unescape(m_title.group(1)).strip(),
+                "creator": (m_org.group(1) if m_org else "Content Rewards").replace("-", " ").title(),
+                "cpm_usd": float(m_rate.group(1)) if m_rate else 1.5,
+                "budget": budget,
+                "verified": (m_ver.group(1) == "true") if m_ver else False,
+                "requires_app": (m_app.group(1) == "true") if m_app else False,
+                "campaign_url": f"https://contentrewards.com/c/campaigns/{cid}",
+            }
+        )
+
+    # Prefer open (no application required), verified, high-CPM campaigns
+    cards.sort(key=lambda c: (not c["requires_app"], c["verified"], c["cpm_usd"], c["budget"]), reverse=True)
+    selected = cards[: max(1, min(20, limit))]
+
+    def _enrich(card: dict) -> dict:
+        try:
+            detail = fetch_content_rewards_campaign(card["campaign_url"])
+            return {**card, "detail": detail}
+        except Exception:
+            return {**card, "detail": None}
+
+    enriched: list[dict] = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(_enrich, c) for c in selected[:8]]
+        for f in futures:
+            enriched.append(f.result())
+    for c in selected[8:]:
+        enriched.append({**c, "detail": None})
+
+    now = datetime.now(timezone.utc).isoformat()
+    synced = 0
+    with_source = 0
+    for item in enriched:
+        cid = f"cr_live_{item['uuid'][:10]}"
+        det = item.get("detail") or {}
+        analysis = det.get("analysis") or parse_campaign_rules_smart(item["title"], item["title"])
+        preset = analysis.get("preset") or {}
+        title = (det.get("title") or item["title"])[:140]
+        creator = (det.get("creator") or item["creator"])[:80]
+        cpm_usd = float(det.get("cpm_usd") or item["cpm_usd"] or 1.5)
+        source_url = str(det.get("source_url") or "").strip()
+        if source_url:
+            with_source += 1
+        region_eligible = "tier1_only" if analysis.get("indian_views_status") == "blocked" else "india_worldwide"
+        region_note = (
+            analysis.get("indian_views_message")
+            or f"Live ContentRewards.com · ${item['budget']:.0f} budget left"
+        )
+        rules_text = (
+            det.get("brief")
+            or det.get("description")
+            or f"Live campaign on ContentRewards.com (${item['budget']:.0f} remaining). {'Requires quick application.' if item['requires_app'] else 'Open to join instantly.'}"
+        )
+        if det.get("assets_locked") and not source_url:
+            rules_text = f"{rules_text} [Source footage unlocked inside ContentRewards.com after clicking Join Campaign]"
+
+        db.execute(
+            """
+            INSERT INTO cr_campaigns (
+                id, platform_name, title, creator, cpm_usd, region_eligible, region_note,
+                platforms_json, min_seconds, max_seconds, target_clip_seconds,
+                aspect, require_captions, require_hook_title, require_watermark,
+                watermark_text, logo_data_url, logo_position, hook_title, required_hashtags, required_mention,
+                source_url, campaign_url, rules_text, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'top-right', ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                creator = excluded.creator,
+                cpm_usd = excluded.cpm_usd,
+                region_eligible = excluded.region_eligible,
+                region_note = excluded.region_note,
+                source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE cr_campaigns.source_url END,
+                rules_text = excluded.rules_text
+            """,
+            (
+                cid,
+                "ContentRewards.com",
+                title,
+                creator,
+                cpm_usd,
+                region_eligible,
+                region_note[:160],
+                json.dumps(["YouTube Shorts", "Instagram Reels"]),
+                int(analysis.get("min_seconds") or 15),
+                int(analysis.get("max_seconds") or 45),
+                int(preset.get("target_clip_seconds") or 30),
+                "9:16",
+                1,
+                1,
+                1 if preset.get("watermark_text") else 0,
+                str(preset.get("watermark_text") or "")[:48],
+                str(preset.get("hook_title") or "")[:90],
+                str(preset.get("required_hashtags") or "#Shorts #Reels #Viral")[:180],
+                str(preset.get("required_mention") or "")[:80],
+                source_url,
+                item["campaign_url"],
+                rules_text[:1000],
+                now,
+            ),
+        )
+        synced += 1
+    db.commit()
+    return {"status": "synced", "synced": synced, "with_source_url": with_source, "discovered_total": len(cards)}
+
+
+def create_content_rewards_router(plan_connection, current_user_dep, require_admin_dep, autopilot_engine=None) -> APIRouter:
     router = APIRouter(prefix="/api/content-rewards", tags=["content-rewards"])
 
     @router.get("/platforms")
@@ -596,6 +784,14 @@ def create_content_rewards_router(plan_connection, current_user_dep, require_adm
                 ),
             )
             db.commit()
+        if autopilot_engine is not None and source_url and region_eligible == "india_worldwide":
+            try:
+                cfg = autopilot_engine.get_settings()
+                if cfg.get("enabled") and cfg.get("auto_content_rewards"):
+                    import threading
+                    threading.Thread(target=lambda: autopilot_engine.tick(force=False), daemon=True).start()
+            except Exception:
+                pass
         return {"status": "created", "id": cid, "title": title}
 
     @router.delete("/campaigns/{campaign_id}")
@@ -606,6 +802,52 @@ def create_content_rewards_router(plan_connection, current_user_dep, require_adm
             db.commit()
         return {"status": "deleted"}
 
+    @router.post("/campaigns/{campaign_id}/autopilot")
+    def send_campaign_to_autopilot(campaign_id: str, payload: dict | None = None, _admin: dict = Depends(require_admin_dep)):
+        if autopilot_engine is None:
+            raise HTTPException(503, "Autopilot engine is unavailable.")
+        with plan_connection() as db:
+            ensure_content_rewards_tables(db)
+            cur = db.execute("SELECT * FROM cr_campaigns WHERE id = ?", (campaign_id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(404, "Campaign not found")
+            cols = [d[0] for d in cur.description]
+            camp = _row_to_campaign(cols, row)
+        opts = payload or {}
+        src_url = str(opts.get("source_url") or camp.get("source_url") or "").strip()
+        if not src_url:
+            raise HTTPException(400, "This campaign has no source video or YouTube channel URL yet.")
+        tpl = str(opts.get("viral_template") or "music_glow").strip()
+        try:
+            res = autopilot_engine.queue_clipping_source(
+                {
+                    "source_url": src_url,
+                    "title": camp.get("title") or "",
+                    "creator": camp.get("creator") or camp.get("platform_name") or "Content Rewards",
+                    "channel_name": camp.get("creator") or camp.get("title") or "Paid Clipping",
+                    "campaign_id": camp.get("id") or "",
+                    "viral_template": tpl,
+                    "max_clips": int(opts.get("max_clips") or 2),
+                    "target_clip_seconds": int(camp.get("target_clip_seconds") or 30),
+                    "min_clip_seconds": int(camp.get("min_seconds") or 15),
+                    "max_clip_seconds": int(camp.get("max_seconds") or 45),
+                    "watermark_text": str(opts.get("watermark_text") or camp.get("watermark_text") or "@CastVaultHQ").strip(),
+                    "hook_title": str(camp.get("hook_title") or "").strip(),
+                    "required_hashtags": str(camp.get("required_hashtags") or "").strip(),
+                    "required_mention": str(camp.get("required_mention") or "").strip(),
+                    "logo_data_url": str(camp.get("logo_data_url") or ""),
+                    "logo_position": str(camp.get("logo_position") or "top-right"),
+                    "platforms": opts.get("platforms") or ["youtube"],
+                    "target_social_id": str(opts.get("target_social_id") or "").strip(),
+                    "target_instagram_id": str(opts.get("target_instagram_id") or "").strip(),
+                    "force_reclip": bool(opts.get("force_reclip", False)),
+                }
+            )
+            return res
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @router.post("/analyze-rules")
     def analyze_rules(payload: RuleAnalyzeRequest):
         analysis = parse_campaign_rules_smart(payload.rules_text, payload.campaign_title)
@@ -615,6 +857,11 @@ def create_content_rewards_router(plan_connection, current_user_dep, require_adm
     @router.post("/import-url")
     def import_campaign_from_url(payload: CampaignImportRequest):
         return fetch_content_rewards_campaign(payload.campaign_url)
+
+    @router.post("/sync-live")
+    def sync_live_campaigns(_admin: dict = Depends(require_admin_dep)):
+        with plan_connection() as db:
+            return sync_live_content_rewards_campaigns(db, limit=12)
 
     @router.get("/submissions")
     def list_submissions(user: dict = Depends(current_user_dep)):

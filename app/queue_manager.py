@@ -5,6 +5,7 @@ Engine for AI_Clipper (Ubuntu 24.04 VPS & Production Environments).
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import logging
 import os
@@ -15,9 +16,10 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 try:
     import psutil
@@ -82,6 +84,18 @@ def init_queue_tables() -> None:
         db.execute("CREATE INDEX IF NOT EXISTS idx_errors_resolved ON system_errors(resolved)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON render_jobs(status)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created ON render_jobs(created_at)")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS site_visits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                day_ist TEXT NOT NULL,
+                path TEXT NOT NULL,
+                referrer_host TEXT NOT NULL DEFAULT 'direct',
+                visitor_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        db.execute("CREATE INDEX IF NOT EXISTS idx_visits_day ON site_visits(day_ist)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_visits_path ON site_visits(path)")
 
 
 init_queue_tables()
@@ -147,6 +161,42 @@ class QueueManager:
     def record_visit(self) -> None:
         with self._lock:
             self._total_visits += 1
+
+    def record_pageview(
+        self,
+        path: str,
+        referrer: str = "",
+        client_ip: str = "",
+        user_agent: str = "",
+    ) -> None:
+        clean_path = (path or "/").split("?")[0].strip()[:180] or "/"
+        if clean_path.startswith("/admin"):
+            return
+        now_utc = datetime.now(timezone.utc)
+        day_ist = (now_utc + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+        fp_src = f"{day_ist}|{client_ip.strip()}|{(user_agent or '').strip()[:120]}"
+        visitor_hash = hashlib.sha256(fp_src.encode("utf-8", errors="ignore")).hexdigest()[:24]
+        ref_host = "direct"
+        if referrer and referrer.strip():
+            try:
+                h = (urlparse(referrer.strip()).hostname or "").lower()
+                if h.startswith("www."):
+                    h = h[4:]
+                if h in ("clipcraft-ai-studio.pages.dev", "localhost", "127.0.0.1"):
+                    ref_host = "internal"
+                elif h:
+                    ref_host = h[:80]
+            except Exception:
+                ref_host = "direct"
+        try:
+            with get_db() as db:
+                db.execute(
+                    """INSERT INTO site_visits (day_ist, path, referrer_host, visitor_hash, created_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (day_ist, clean_path, ref_host, visitor_hash, now_utc.isoformat()),
+                )
+        except Exception as exc:
+            logger.debug("Pageview insert skipped: %s", exc)
 
     def enqueue_job(
         self,
@@ -553,6 +603,63 @@ def get_system_metrics(queue_mgr: QueueManager) -> Dict[str, Any]:
 
     success_rate = round((successful_renders / total_renders * 100), 1) if total_renders else 100.0
 
+    today_ist = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+    today_pageviews = 0
+    today_unique = 0
+    total_pageviews = 0
+    total_unique = 0
+    top_pages: List[Dict[str, Any]] = []
+    top_referrers: List[Dict[str, Any]] = []
+    daily_visits: List[Dict[str, Any]] = []
+    try:
+        with get_db() as db:
+            r_tot = db.execute(
+                "SELECT COUNT(*) AS pv, COUNT(DISTINCT visitor_hash) AS uv FROM site_visits"
+            ).fetchone()
+            if r_tot:
+                total_pageviews = int(r_tot["pv"] or 0)
+                total_unique = int(r_tot["uv"] or 0)
+            r_day = db.execute(
+                "SELECT COUNT(*) AS pv, COUNT(DISTINCT visitor_hash) AS uv FROM site_visits WHERE day_ist = ?",
+                (today_ist,),
+            ).fetchone()
+            if r_day:
+                today_pageviews = int(r_day["pv"] or 0)
+                today_unique = int(r_day["uv"] or 0)
+            top_pages = [
+                {"path": r["path"], "views": int(r["views"]), "visitors": int(r["visitors"])}
+                for r in db.execute(
+                    """SELECT path, COUNT(*) AS views, COUNT(DISTINCT visitor_hash) AS visitors
+                       FROM site_visits
+                       GROUP BY path
+                       ORDER BY views DESC
+                       LIMIT 6"""
+                ).fetchall()
+            ]
+            top_referrers = [
+                {"source": r["referrer_host"], "views": int(r["views"]), "visitors": int(r["visitors"])}
+                for r in db.execute(
+                    """SELECT referrer_host, COUNT(*) AS views, COUNT(DISTINCT visitor_hash) AS visitors
+                       FROM site_visits
+                       WHERE referrer_host != 'internal'
+                       GROUP BY referrer_host
+                       ORDER BY views DESC
+                       LIMIT 6"""
+                ).fetchall()
+            ]
+            daily_visits = [
+                {"day": r["day_ist"], "views": int(r["views"]), "visitors": int(r["visitors"])}
+                for r in db.execute(
+                    """SELECT day_ist, COUNT(*) AS views, COUNT(DISTINCT visitor_hash) AS visitors
+                       FROM site_visits
+                       GROUP BY day_ist
+                       ORDER BY day_ist DESC
+                       LIMIT 7"""
+                ).fetchall()
+            ]
+    except Exception:
+        pass
+
     return {
         "cpu_percent": cpu_percent,
         "memory": {
@@ -573,7 +680,14 @@ def get_system_metrics(queue_mgr: QueueManager) -> Dict[str, Any]:
             "maintenance_mode": queue_mgr.maintenance_mode,
         },
         "traffic": {
-            "total_visits": queue_mgr._total_visits,
+            "total_visits": total_pageviews or queue_mgr._total_visits,
+            "total_pageviews": total_pageviews,
+            "total_unique_visitors": total_unique,
+            "today_pageviews": today_pageviews,
+            "today_unique_visitors": today_unique,
+            "top_pages": top_pages,
+            "top_referrers": top_referrers,
+            "daily_visits": daily_visits,
             "renders_today": queue_mgr._renders_today,
             "total_renders": total_renders,
             "success_rate_percent": success_rate,
