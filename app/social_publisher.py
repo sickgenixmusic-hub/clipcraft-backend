@@ -258,7 +258,7 @@ class SocialPublisher:
             if row:
                 candidates.append(dict(row))
         for row in db.execute(
-            "SELECT * FROM social_channels WHERE platform = ? ORDER BY is_default DESC, created_at ASC",
+            "SELECT * FROM social_channels WHERE platform = ? ORDER BY updated_at DESC, is_default DESC, created_at DESC",
             (plat,),
         ).fetchall():
             candidates.append(dict(row))
@@ -490,6 +490,13 @@ class SocialPublisher:
                     now_iso,
                 ),
             )
+            # Keep sibling unconnected OAuth slots & legacy account synced with latest saved credentials
+            if plat == "youtube" and csec_clean:
+                db.execute(
+                    """UPDATE social_channels SET client_id = COALESCE(NULLIF(?, ''), client_id), client_secret = ?, updated_at = ?
+                       WHERE platform = 'youtube' AND connected = 0""",
+                    (cid_clean, csec_clean, now_iso),
+                )
             self._sync_legacy_account(db, plat)
             saved_row = db.execute("SELECT * FROM social_channels WHERE id = ?", (resolved_id,)).fetchone()
         return self._serialize_channel(saved_row)
@@ -516,15 +523,26 @@ class SocialPublisher:
             row = db.execute("SELECT * FROM social_channels WHERE id = ?", (key,)).fetchone()
             if row:
                 plat = row["platform"]
-                if delete_row and not row["is_default"]:
+                if delete_row:
                     db.execute("DELETE FROM social_channels WHERE id = ?", (key,))
                 else:
                     db.execute(
                         """UPDATE social_channels
                            SET connected = 0, account_name = '', account_id = '',
+                               client_id = '', client_secret = '',
                                access_token = '', refresh_token = '', updated_at = ?
                            WHERE id = ?""",
                         (now_iso, key),
+                    )
+                rem = db.execute("SELECT COUNT(*) FROM social_channels WHERE platform = ?", (plat,)).fetchone()[0]
+                if rem == 0:
+                    db.execute(
+                        """UPDATE social_accounts
+                           SET connected = 0, account_name = '', account_id = '',
+                               client_id = '', client_secret = '',
+                               access_token = '', refresh_token = '', updated_at = ?
+                           WHERE platform = ?""",
+                        (now_iso, plat),
                     )
                 self._sync_legacy_account(db, plat)
                 return self.get_accounts_summary().get(plat, {"platform": plat, "connected": False})
