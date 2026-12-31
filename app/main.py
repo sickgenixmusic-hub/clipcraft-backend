@@ -2146,17 +2146,21 @@ def social_oauth_callback(
     error: str = "",
 ):
     if error:
-        return RedirectResponse(f"/admin?social_error={error}", status_code=302)
+        from urllib.parse import quote
+        return RedirectResponse(f"/admin?social_error={quote(str(error)[:160])}", status_code=302)
     if not code:
         raise HTTPException(400, "Missing OAuth authorization code")
     redirect_uri = _oauth_redirect_uri(request, platform)
     state_data = _decode_oauth_state(state)
     target_id = str(state_data.get("t") or "")
     try:
-        social_publisher.exchange_oauth_code(platform, code, redirect_uri, target_id=target_id)
-        return RedirectResponse(f"/admin?social_connected={platform}", status_code=302)
+        saved = social_publisher.exchange_oauth_code(platform, code, redirect_uri, target_id=target_id)
+        from urllib.parse import quote
+        ch_name = quote(str(saved.get("account_name") or platform)[:80])
+        return RedirectResponse(f"/admin?social_connected={platform}&channel={ch_name}", status_code=302)
     except Exception as exc:
-        return RedirectResponse(f"/admin?social_error={str(exc)[:120]}", status_code=302)
+        from urllib.parse import quote
+        return RedirectResponse(f"/admin?social_error={quote(str(exc)[:180])}", status_code=302)
 
 
 @app.get("/api/admin/social/schedule")

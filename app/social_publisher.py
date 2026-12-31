@@ -627,6 +627,7 @@ class SocialPublisher:
 
             return self.save_account(
                 "youtube",
+                target_id=target_id,
                 account_name=channel_title,
                 account_id=channel_id,
                 client_id=client_id,
